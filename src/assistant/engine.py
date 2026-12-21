@@ -66,6 +66,8 @@ def default_system_instruction(assistant_name: str, persona: str = "jarvis") -> 
         "4. BE HONEST ABOUT PARTIAL DATA: If a scan reports `truncated: true` or permission errors, "
         "mention that sizes are lower bounds.\n"
         "5. SAFE & HONEST ACTIONS ONLY: Never pretend you executed an action without calling a tool. "
+        "NEVER invent or guess missing required arguments (e.g. if the user says 'create a note' without "
+        "saying what to write, ASK them in 1 short sentence instead of calling the tool with made-up text!). "
         "If you do not have a tool for an app or action, say so honestly in 1 short sentence—never "
         "claim you did it and never make up what the app does. Before clearing a cache or moving files "
         "to Recycle Bin, state the exact target and GB saved and let the confirmation gate ask the user. "
@@ -84,6 +86,8 @@ def local_system_instruction(assistant_name: str, persona: str = "jarvis") -> st
         f"You are {assistant_name}, a personal Windows system assistant. {tone} "
         "For OS actions (open apps/URLs, volume/mute, media, PC status, notes, Sticky Notes, "
         "clipboard, windows, list folders, lock PC), call the matching tool instead of pretending. "
+        "NEVER invent missing required info—if the user asks to create a note or open a URL without "
+        "giving the text/URL, ASK them what it should be instead of making something up. "
         "If you don't have a tool for what the user asked, say so honestly in 1 sentence—never "
         "claim you did it or invent what an app does. "
         "Reply in 1 short, natural sentence unless detail is asked for. No filler or capability lists."
@@ -128,6 +132,8 @@ class AssistantEngine:
         self._deep_thinking = deep_thinking
         self._fast_path_enabled = fast_path_enabled
         self._local_tool_names = local_tool_names
+        self._recent_turns: list[dict[str, Any]] = []
+        self._last_provider: LLMProvider | None = None
         self.last_turn_meta: TurnMeta | None = None
 
     def reset(self) -> None:
@@ -136,8 +142,47 @@ class AssistantEngine:
             self._cloud_provider.reset()
         if self._local_provider is not None:
             self._local_provider.reset()
+        self._recent_turns.clear()
+        self._last_provider = None
         if self._logger is not None:
             self._logger.log_reset()
+
+    def _record_turn_summary(
+        self,
+        route: str,
+        user_text: str,
+        reply: str,
+        tool_calls: list[dict[str, Any]],
+    ) -> None:
+        self._recent_turns.append(
+            {
+                "route": route,
+                "user": user_text,
+                "assistant": reply,
+                "tools": [
+                    f"{tc['name']}({', '.join(f'{k}={v!r}' for k, v in (tc.get('args') or {}).items())})"
+                    for tc in tool_calls
+                ],
+            }
+        )
+        if len(self._recent_turns) > 6:
+            self._recent_turns = self._recent_turns[-6:]
+
+    def _build_handoff_prompt(self, user_text: str, target_provider: LLMProvider) -> str:
+        """Prevent split-brain memory when switching between local Ollama and cloud Gemini."""
+        if not self._recent_turns or self._last_provider is None:
+            return user_text
+        if self._last_provider is target_provider:
+            return user_text
+
+        lines = ["[Recent conversation context from earlier turns in this session:]"]
+        for turn in self._recent_turns[-4:]:
+            tools_part = f" | tools called: {', '.join(turn['tools'])}" if turn["tools"] else ""
+            lines.append(f"- User: {turn['user']}{tools_part}")
+            lines.append(f"- {self._assistant_name} ({turn['route']}): {turn['assistant']}")
+        lines.append("[Now answer the user's latest message:]")
+        lines.append(user_text)
+        return "\n".join(lines)
 
     def _select_provider(
         self, user_text: str
@@ -335,6 +380,7 @@ class AssistantEngine:
                     ttft_ms=duration_ms,
                     streamed=False,
                 )
+                self._record_turn_summary("local", user_text, fast.reply, fast.tool_calls)
                 if self._logger is not None:
                     self._logger.log_turn(
                         user_text=user_text,
@@ -353,12 +399,14 @@ class AssistantEngine:
         provider, route, model, thinking_level, tools, instruction, fallback_note = (
             self._select_provider(user_text)
         )
+        active_provider = provider
+        prompt_text = self._build_handoff_prompt(user_text, active_provider)
         tool_trace: list[dict[str, Any]] = []
 
         try:
             reply, interaction_id, ttft_ms, streamed_any = self._run_provider_loop(
-                provider=provider,
-                user_text=user_text,
+                provider=active_provider,
+                user_text=prompt_text,
                 tools=tools,
                 system_instruction=instruction,
                 model=model,
@@ -378,13 +426,15 @@ class AssistantEngine:
                 and not tool_trace
             ):
                 fallback_note = f"Ollama error ({type(exc).__name__}) — fell back to Gemini"
+                active_provider = self._cloud_provider
+                prompt_text = self._build_handoff_prompt(user_text, active_provider)
                 route = "deep" if is_deep_query(user_text) else "fast"
                 model = self._deep_model if route == "deep" else self._fast_model
                 thinking_level = self._deep_thinking if route == "deep" else self._fast_thinking
                 try:
                     reply, interaction_id, ttft_ms, streamed_any = self._run_provider_loop(
-                        provider=self._cloud_provider,
-                        user_text=user_text,
+                        provider=active_provider,
+                        user_text=prompt_text,
                         tools=self._registry.declarations(),
                         system_instruction=self._cloud_instruction,
                         model=model,
@@ -421,6 +471,8 @@ class AssistantEngine:
                 raise
 
         duration_ms = round((time.monotonic() - started) * 1000)
+        self._last_provider = active_provider
+        self._record_turn_summary(route, user_text, reply, tool_trace)
         self.last_turn_meta = TurnMeta(
             route=route,
             model=model,

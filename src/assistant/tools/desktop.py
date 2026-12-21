@@ -142,20 +142,28 @@ def list_open_windows() -> dict[str, Any]:
     return {"ok": True, "count": len(windows), "windows": windows[:40]}
 
 
-def _focus_hwnd(hwnd: int) -> None:
+def _focus_hwnd(hwnd: int) -> bool:
     import win32con
     import win32gui
 
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
     # Windows restricts SetForegroundWindow unless an input key event occurred recently.
-    try:
-        win32gui.SetForegroundWindow(hwnd)
-    except Exception:
-        user32 = ctypes.windll.user32
-        user32.keybd_event(0x12, 0, 0, 0)  # Alt tap workaround
-        user32.keybd_event(0x12, 0, _KEYEVENTF_KEYUP, 0)
-        win32gui.SetForegroundWindow(hwnd)
+    for attempt in range(3):
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            user32 = ctypes.windll.user32
+            user32.keybd_event(0x12, 0, 0, 0)  # Alt tap workaround
+            user32.keybd_event(0x12, 0, _KEYEVENTF_KEYUP, 0)
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        time.sleep(0.12)
+        if win32gui.GetForegroundWindow() == hwnd:
+            return True
+    return False
 
 
 def control_window(title_query: str, action: str) -> dict[str, Any]:
@@ -192,7 +200,11 @@ def control_window(title_query: str, action: str) -> dict[str, Any]:
     hwnd = target["hwnd"]
     try:
         if act == "focus":
-            _focus_hwnd(hwnd)
+            if not _focus_hwnd(hwnd):
+                return {
+                    "ok": False,
+                    "error": f"Windows blocked focusing '{target['title']}'.",
+                }
         elif act == "minimize":
             win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
         elif act == "maximize":
@@ -260,10 +272,17 @@ def create_sticky_note(text: str) -> dict[str, Any]:
         }
 
     try:
-        _focus_hwnd(sticky_win["hwnd"])
+        if not _focus_hwnd(sticky_win["hwnd"]):
+            return {
+                "ok": False,
+                "error": (
+                    "Could not bring Sticky Notes to the foreground, so I didn't press Ctrl+N "
+                    "to avoid typing into the wrong window."
+                ),
+            }
         time.sleep(0.35)
         _press_combo(_VK_CONTROL, _VK_N)
-        time.sleep(0.4)
+        time.sleep(0.45)
         _write_clipboard_text(cleaned)
         time.sleep(0.1)
         _press_combo(_VK_CONTROL, _VK_V)
@@ -315,14 +334,16 @@ def get_desktop_tools() -> list[ToolSpec]:
             name="create_sticky_note",
             description=(
                 "Create a real note inside the Windows Sticky Notes desktop app "
-                "(opens Sticky Notes, presses Ctrl+N, and pastes the note text)."
+                "(opens Sticky Notes, presses Ctrl+N, and pastes the note text). "
+                "ONLY call this when the user explicitly specifies what the note should say; "
+                "if they haven't given the text yet, ASK them first instead of inventing placeholder text."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "text": {
                         "type": "string",
-                        "description": "Text to put into the new Sticky Note.",
+                        "description": "Exact note content provided by the user. Never invent or guess this.",
                     }
                 },
                 "required": ["text"],

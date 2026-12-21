@@ -236,3 +236,33 @@ def test_hybrid_falls_back_to_gemini_when_ollama_unavailable_or_errors() -> None
     assert engine2.last_turn_meta is not None
     assert engine2.last_turn_meta.fallback_note is not None
     assert "ConnectionError" in engine2.last_turn_meta.fallback_note
+
+
+def test_cross_provider_memory_handoff() -> None:
+    reg = _registry()
+    local = FakeProvider(
+        [
+            LLMResponse(tool_calls=[ToolCall(id="lc_1", name="add", arguments={"a": 4, "b": 6})]),
+            LLMResponse(text="That equals 10."),
+        ],
+        available=True,
+    )
+    cloud = FakeProvider([LLMResponse(text="Earlier I called add(a=4, b=6) and got 10.")], available=True)
+
+    engine = AssistantEngine(
+        registry=reg,
+        cloud_provider=cloud,
+        local_provider=local,
+        provider_mode="hybrid",
+        local_tool_names=frozenset({"add", "ping"}),
+    )
+
+    assert engine.handle_turn("add 4 and 6") == "That equals 10."
+    assert engine.last_turn_meta is not None and engine.last_turn_meta.route == "local_llm"
+
+    # Next turn contains deep keyword ("why"), switching local_llm -> deep cloud.
+    reply = engine.handle_turn("why did you add those numbers?")
+    assert "add(a=4, b=6)" in reply
+    handed_off_prompt = cloud.calls[0]["text"]
+    assert "add(a=4, b=6)" in handed_off_prompt
+    assert "That equals 10." in handed_off_prompt
