@@ -28,6 +28,7 @@ APP_ALLOWLIST: dict[str, tuple[str, ...]] = {
 # URI-based Windows shortcuts opened via os.startfile.
 URI_ALLOWLIST: dict[str, str] = {
     "settings": "ms-settings:",
+    "sticky_notes": "ms-stikynotes:",
 }
 
 
@@ -109,6 +110,8 @@ def open_app(app_name: str) -> dict[str, Any]:
         "google_chrome": "chrome",
         "microsoft_edge": "edge",
         "taskmgr": "task_manager",
+        "sticky": "sticky_notes",
+        "stickynotes": "sticky_notes",
     }
     key = aliases.get(key, key)
 

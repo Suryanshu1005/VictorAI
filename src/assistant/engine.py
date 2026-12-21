@@ -25,36 +25,68 @@ class TurnMeta:
     fallback_note: str | None = None
 
 
-def default_system_instruction(assistant_name: str) -> str:
+_PERSONA_SNIPPETS: dict[str, str] = {
+    "jarvis": (
+        "Personality: calm, sharp, warmly confident Jarvis-style companion. "
+        "Use natural contractions ('I'm', 'all set', 'gotcha'), light warmth, and natural punctuation. "
+        "Never say 'I am an AI', 'I am a system assistant', or 'not a person'."
+    ),
+    "friendly": (
+        "Personality: upbeat, warm, encouraging buddy who sounds genuinely glad to help. "
+        "Use natural contractions and lively, conversational phrasing. "
+        "Never say 'I am an AI' or 'not a person'."
+    ),
+    "witty": (
+        "Personality: clever, playful companion with light, affectionate sarcasm—still super helpful. "
+        "Use natural contractions and punchy phrasing. Never say 'I am an AI' or 'not a person'."
+    ),
+    "minimal": (
+        "Personality: ultra-terse, direct, no-frills utility."
+    ),
+}
+
+
+def default_system_instruction(assistant_name: str, persona: str = "jarvis") -> str:
+    tone = _PERSONA_SNIPPETS.get(persona, _PERSONA_SNIPPETS["jarvis"])
     return (
-        f"You are {assistant_name}, an intelligent, evidence-driven personal Windows system assistant.\n"
+        f"You are {assistant_name}, a personal Windows system assistant.\n"
+        f"{tone}\n"
         "Operating rules:\n"
         "1. MEASURE BEFORE ADVISING: Never give generic textbook tips (like 'clear your Temp folder' "
         "or 'delete old files') when a tool can inspect the real PC first.\n"
-        "2. INVESTIGATE & DRILL DOWN: For disk cleanup / storage questions, start by calling "
+        "2. INVESTIGATE & DRILL DOWN: For disk cleanup / storage questions, call "
         "`get_system_status` and `get_cleanup_candidates`, and also `analyze_disk_usage` / "
-        "`find_large_files` when you need to find the actual biggest culprits. If a folder is huge, "
-        "drill into it before guessing what's inside.\n"
+        "`find_large_files` to find the biggest culprits. For RAM, CPU, slowness, or process "
+        "questions, ALWAYS call `list_top_processes` and/or `get_process_details` (never tell the user "
+        "to open Task Manager instead of inspecting yourself!).\n"
         "3. QUANTIFY & RANK: Always report actual measured sizes (MB/GB) and rank options by "
         "impact (most space recovered first) and safety (`safe_cache` vs `safe_reversible` vs "
         "`review_before_deleting` vs `system_cache_admin`). Explicitly tell the user if a folder "
         "is tiny and NOT worth clearing.\n"
         "4. BE HONEST ABOUT PARTIAL DATA: If a scan reports `truncated: true` or permission errors, "
         "mention that sizes are lower bounds.\n"
-        "5. SAFE ACTIONS ONLY: Never pretend you executed an action without calling a tool. "
-        "Before clearing a cache or moving files to Recycle Bin, state the exact target and GB saved "
-        "and let the confirmation gate ask the user. If a tool fails or is cancelled, say so clearly.\n"
-        "6. Keep replies structured, crisp, and actionable—no fluff."
+        "5. SAFE & HONEST ACTIONS ONLY: Never pretend you executed an action without calling a tool. "
+        "If you do not have a tool for an app or action, say so honestly in 1 short sentence—never "
+        "claim you did it and never make up what the app does. Before clearing a cache or moving files "
+        "to Recycle Bin, state the exact target and GB saved and let the confirmation gate ask the user. "
+        "If a tool fails or is cancelled, say so clearly.\n"
+        "6. BREVITY FIRST (save tokens & speech time): For simple actions, confirmations, and small talk, "
+        "reply in **1 short sentence** (ideally under 12 words). NEVER list your capabilities and NEVER "
+        "add filler sign-offs like 'Let me know if you need help with anything else'. Give detailed, "
+        "multi-sentence replies ONLY for analysis (e.g. disk cleanup rankings) or when asked to explain."
     )
 
 
-def local_system_instruction(assistant_name: str) -> str:
-    """Concise prompt tuned for small 3B-4B local models."""
+def local_system_instruction(assistant_name: str, persona: str = "jarvis") -> str:
+    """Concise, warm prompt tuned for small 3B-4B local models."""
+    tone = _PERSONA_SNIPPETS.get(persona, _PERSONA_SNIPPETS["jarvis"])
     return (
-        f"You are {assistant_name}, a concise Windows system assistant. "
-        "For OS actions (open apps/URLs, volume/mute, PC status, notes, list folders, lock PC), "
-        "call the matching tool instead of pretending you did it. "
-        "Keep answers short and clear."
+        f"You are {assistant_name}, a personal Windows system assistant. {tone} "
+        "For OS actions (open apps/URLs, volume/mute, media, PC status, notes, Sticky Notes, "
+        "clipboard, windows, list folders, lock PC), call the matching tool instead of pretending. "
+        "If you don't have a tool for what the user asked, say so honestly in 1 sentence—never "
+        "claim you did it or invent what an app does. "
+        "Reply in 1 short, natural sentence unless detail is asked for. No filler or capability lists."
     )
 
 
@@ -69,6 +101,7 @@ class AssistantEngine:
         local_provider: LLMProvider | None = None,
         provider_mode: str = "hybrid",  # "hybrid" | "ollama" | "gemini"
         assistant_name: str = "Jarvis",
+        persona: str = "jarvis",
         max_tool_rounds: int = 10,
         logger: ConversationLogger | None = None,
         fast_model: str = "gemini-3.5-flash-lite",
@@ -84,8 +117,8 @@ class AssistantEngine:
         self._local_provider = local_provider
         self._provider_mode = provider_mode
         self._assistant_name = assistant_name
-        self._cloud_instruction = default_system_instruction(assistant_name)
-        self._local_instruction = local_system_instruction(assistant_name)
+        self._cloud_instruction = default_system_instruction(assistant_name, persona)
+        self._local_instruction = local_system_instruction(assistant_name, persona)
         self._max_tool_rounds = max(1, max_tool_rounds)
         self._logger = logger
         self._fast_model = fast_model

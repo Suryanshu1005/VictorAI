@@ -96,7 +96,7 @@ def play_audio_interruptible(
     *,
     chunk_ms: int = 40,
 ) -> bool:
-    """Play mono float32 PCM samples, stopping promptly if stop_event is set."""
+    """Play mono float32 PCM via PortAudio's buffered callback (clean audio + instant stop)."""
     import numpy as np
     import sounddevice as sd
 
@@ -104,17 +104,18 @@ def play_audio_interruptible(
     if arr.size == 0:
         return True
 
-    chunk_size = max(256, int(sample_rate * chunk_ms / 1000))
-    pos = 0
-    interrupted = False
+    duration_s = arr.size / float(sample_rate)
+    poll_s = max(0.02, chunk_ms / 1000.0)
+    sd.play(arr, samplerate=sample_rate, blocking=False)
 
-    with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
-        while pos < arr.size:
-            if stop_event is not None and stop_event.is_set():
-                interrupted = True
-                break
-            end = min(arr.size, pos + chunk_size)
-            stream.write(arr[pos:end].reshape(-1, 1))
-            pos = end
+    elapsed = 0.0
+    while elapsed < duration_s:
+        if stop_event is not None and stop_event.is_set():
+            sd.stop()
+            return False
+        step = min(poll_s, duration_s - elapsed)
+        threading.Event().wait(step)
+        elapsed += step
 
-    return not interrupted
+    sd.wait()
+    return True

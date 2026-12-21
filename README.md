@@ -45,7 +45,14 @@ All prompts, tool calls, tool results, replies, routes, `ttft_ms`, `duration_ms`
 - `preview_cleanup` (`safe`) — dry-run preview of space freed by clearing an allowlisted cache
 - `clean_cache` (`confirm`) — clears an allowlisted safe cache (skips locked files) after `y/N` confirmation
 - `move_to_recycle_bin` (`confirm`) — reversibly moves specific user-approved files/folders to the Recycle Bin
-- `open_app` (`safe`) — allowlisted apps (`notepad`, `calculator`, `explorer`, `chrome`, `edge`, `vscode`, `terminal`, `settings`, `task_manager`)
+- `list_top_processes` (`safe`) — ranks running processes by RAM or CPU (grouped by app name by default)
+- `get_process_details` (`safe`) — detailed info + direct subprocesses/children for any PID or app name
+- `terminate_process` (`confirm`) — stops a specific user-approved PID (blocks critical Windows processes and self)
+- `create_sticky_note` (`safe`) — creates a real note in the Windows Sticky Notes desktop app
+- `get_clipboard`, `set_clipboard` (`safe`) — reads/writes Windows clipboard text
+- `list_open_windows`, `control_window` (`safe`) — lists, focuses, minimizes, maximizes, restores, or gracefully closes open windows
+- `media_control` (`safe`) — sends global media keys (`play_pause`, `next`, `previous`, `stop`)
+- `open_app` (`safe`) — allowlisted apps (`notepad`, `calculator`, `explorer`, `chrome`, `edge`, `vscode`, `terminal`, `settings`, `sticky_notes`, `task_manager`)
 - `open_url` (`safe`) — opens `http://` or `https://` URLs in your default browser
 - `get_volume`, `set_volume`, `toggle_mute` (`safe`) — Windows master audio via `pycaw`
 - `take_note`, `list_notes` (`safe`) — timestamped notes saved to `data/notes.md`

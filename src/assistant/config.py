@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
 VALID_PROVIDERS = {"hybrid", "ollama", "gemini"}
 VALID_TTS_PROVIDERS = {"kokoro", "edge", "sapi5"}
+VALID_PERSONAS = {"jarvis", "friendly", "witty", "minimal"}
 
 
 def _clean_thinking_level(raw: str, default: str) -> str:
@@ -30,6 +31,13 @@ def _clean_provider(raw: str, default: str = "hybrid") -> str:
 def _clean_tts_provider(raw: str, default: str = "kokoro") -> str:
     value = raw.strip().lower()
     if value in VALID_TTS_PROVIDERS:
+        return value
+    return default
+
+
+def _clean_persona(raw: str, default: str = "jarvis") -> str:
+    value = raw.strip().lower()
+    if value in VALID_PERSONAS:
         return value
     return default
 
@@ -61,11 +69,14 @@ class Settings:
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:3b"
     ollama_keep_alive: str = "10m"
+    ollama_auto_start: bool = True
+    ollama_llm_library: str = "vulkan"
     thinking_level: str = "minimal"
     deep_thinking_level: str = "low"
     fast_path_enabled: bool = True
     stream_enabled: bool = True
     assistant_name: str = "Jarvis"
+    assistant_persona: str = "jarvis"
     notes_file: Path = Path("data/notes.md")
     log_file: Path = Path("data/conversations.jsonl")
     max_tool_rounds: int = 10
@@ -85,8 +96,8 @@ class Settings:
 
 
 def load_settings(env_path: Path | None = None) -> Settings:
-    """Load settings from `.env` (if present) and process environment."""
-    load_dotenv(dotenv_path=env_path)
+    """Load settings from `.env` (if present), overriding stale shell variables."""
+    load_dotenv(dotenv_path=env_path, override=True)
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     llm_provider = _clean_provider(os.getenv("LLM_PROVIDER", "hybrid"), "hybrid")
@@ -100,11 +111,14 @@ def load_settings(env_path: Path | None = None) -> Settings:
     )
     ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip() or "qwen2.5:3b"
     ollama_keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "10m").strip() or "10m"
+    ollama_auto_start = _parse_bool(os.getenv("OLLAMA_AUTO_START", "true"), True)
+    ollama_llm_library = os.getenv("OLLAMA_LLM_LIBRARY", "vulkan").strip()
     thinking_level = _clean_thinking_level(os.getenv("THINKING_LEVEL", "minimal"), "minimal")
     deep_thinking_level = _clean_thinking_level(os.getenv("DEEP_THINKING_LEVEL", "low"), "low")
     fast_path_enabled = _parse_bool(os.getenv("FAST_PATH_ENABLED", "true"), True)
     stream_enabled = _parse_bool(os.getenv("STREAM_ENABLED", "true"), True)
     name = os.getenv("ASSISTANT_NAME", "Jarvis").strip() or "Jarvis"
+    persona = _clean_persona(os.getenv("ASSISTANT_PERSONA", "jarvis"), "jarvis")
     notes_file = Path(os.getenv("NOTES_FILE", "data/notes.md").strip() or "data/notes.md")
     log_file = Path(
         os.getenv("LOG_FILE", "data/conversations.jsonl").strip() or "data/conversations.jsonl"
@@ -141,11 +155,14 @@ def load_settings(env_path: Path | None = None) -> Settings:
         ollama_base_url=ollama_base_url,
         ollama_model=ollama_model,
         ollama_keep_alive=ollama_keep_alive,
+        ollama_auto_start=ollama_auto_start,
+        ollama_llm_library=ollama_llm_library,
         thinking_level=thinking_level,
         deep_thinking_level=deep_thinking_level,
         fast_path_enabled=fast_path_enabled,
         stream_enabled=stream_enabled,
         assistant_name=name,
+        assistant_persona=persona,
         notes_file=notes_file,
         log_file=log_file,
         max_tool_rounds=max_rounds,

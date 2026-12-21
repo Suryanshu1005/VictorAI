@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -30,10 +31,27 @@ _DEEP_KEYWORDS = (
     "recommend",
     "audit",
     "plan",
+    "process",
+    "processes",
+    "subprocess",
+    "memory",
+    "ram",
+    "cpu",
+    "kill",
+    "task manager",
+    "running",
 )
 
 _GREETING_RE = re.compile(
-    r"^(hi|hey|hello|yo|sup|hola|good\s+(morning|afternoon|evening))(\s+(dude|bro|buddy|man|victor|assistant|there))?[!?.]*$",
+    r"^(hi|hey|hello|yo|sup|hola|good\s+(morning|afternoon|evening))(\s+(dude|bro|buddy|man|victor|jarvis|assistant|there))?[!?.]*$",
+    re.IGNORECASE,
+)
+_ACK_RE = re.compile(
+    r"^(ok|okay|k|got\s+it|alright|all\s+right|sure|cool|nice|great|awesome|sounds\s+good|fine|understood|perfect|good|nothing|no\s+thanks|nope|that'?s\s+all|never\s*mind|nevermind)(\s+(victor|jarvis|dude|bro|buddy|man))?[!?.]*$",
+    re.IGNORECASE,
+)
+_THANKS_RE = re.compile(
+    r"^(thanks|thank\s+you|thx|ty)(\s+(so\s+much|a\s+lot|victor|jarvis|dude|bro|buddy|man))?[!?.]*$",
     re.IGNORECASE,
 )
 _SET_VOLUME_RE = re.compile(
@@ -123,8 +141,24 @@ def try_local_fast_path(
         return None
 
     if _GREETING_RE.match(text):
+        reply = random.choice(
+            [
+                f"Hey! {assistant_name} here.",
+                f"Hey! What's up?",
+                f"Hi there! Ready when you are.",
+            ]
+        )
+        return FastPathOutcome(reply=reply, tool_calls=[])
+
+    if _THANKS_RE.match(text):
         return FastPathOutcome(
-            reply=f"Hey! {assistant_name} here. What do you need?",
+            reply=random.choice(["Anytime!", "You got it!", "Happy to help!"]),
+            tool_calls=[],
+        )
+
+    if _ACK_RE.match(text):
+        return FastPathOutcome(
+            reply=random.choice(["Got it.", "All good.", "Sure thing."]),
             tool_calls=[],
         )
 

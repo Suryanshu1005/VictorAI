@@ -166,6 +166,8 @@ class GeminiProvider:
             cfg_kwargs["tools"] = built_tools
         if chosen_thinking:
             cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=chosen_thinking)
+            if chosen_thinking == "minimal":
+                cfg_kwargs["max_output_tokens"] = 150
         return types.GenerateContentConfig(**cfg_kwargs)
 
     def send_user(
@@ -456,7 +458,7 @@ class OllamaProvider:
             "messages": [{"role": "system", "content": system_instruction}, *self._messages],
             "stream": use_stream,
             "keep_alive": self._keep_alive,
-            "options": {"temperature": 0.2, "num_ctx": 2048},
+            "options": {"temperature": 0.45, "num_ctx": 2048},
         }
         if tools:
             payload["tools"] = self._to_ollama_tools(tools)

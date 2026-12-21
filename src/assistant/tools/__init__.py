@@ -3,7 +3,9 @@ from __future__ import annotations
 from assistant.config import Settings
 from assistant.registry import ToolRegistry
 from assistant.tools.audio import get_audio_tools
+from assistant.tools.desktop import get_desktop_tools
 from assistant.tools.notes import get_notes_tools
+from assistant.tools.processes import get_process_tools
 from assistant.tools.storage import get_storage_tools
 from assistant.tools.system import get_system_tools
 
@@ -20,6 +22,12 @@ LOCAL_LLM_TOOLS: frozenset[str] = frozenset(
         "take_note",
         "list_notes",
         "list_directory",
+        "create_sticky_note",
+        "get_clipboard",
+        "set_clipboard",
+        "list_open_windows",
+        "control_window",
+        "media_control",
     }
 )
 
@@ -30,6 +38,8 @@ def build_default_registry(settings: Settings) -> ToolRegistry:
     for spec in (
         *get_system_tools(),
         *get_audio_tools(),
+        *get_desktop_tools(),
+        *get_process_tools(),
         *get_storage_tools(),
         *get_notes_tools(settings.notes_file),
     ):

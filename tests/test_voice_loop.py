@@ -62,9 +62,9 @@ def test_voice_loop_empty_audio_and_local_greeting() -> None:
         record_fn=lambda max_s: [0.1, 0.2],
     )
     reply = loop_hi.run_once()
-    assert reply is not None and "Jarvis" in reply
+    assert reply is not None and len(reply.split()) <= 6
     assert len(tts.spoken) == 1
-    assert "Jarvis" in tts.spoken[0]
+    assert tts.spoken[0] == reply
 
 
 def test_voice_loop_confirmation_approves_and_denies() -> None:

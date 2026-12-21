@@ -64,8 +64,19 @@ def test_local_fast_path_greeting_and_commands() -> None:
 
     hi = try_local_fast_path("Hi dude", reg, assistant_name="Jarvis")
     assert hi is not None
-    assert "Jarvis" in hi.reply
+    assert len(hi.reply.split()) <= 6
     assert hi.tool_calls == []
+
+    for ack in ("Okay.", "ok", "got it", "sounds good", "nothing"):
+        res = try_local_fast_path(ack, reg, assistant_name="Victor")
+        assert res is not None, f"Expected local fast path for {ack!r}"
+        assert res.tool_calls == []
+        assert len(res.reply.split()) <= 3
+
+    thanks = try_local_fast_path("thanks victor!", reg, assistant_name="Victor")
+    assert thanks is not None
+    assert thanks.reply in {"Anytime!", "You got it!", "Happy to help!"}
+    assert thanks.tool_calls == []
 
     vol = try_local_fast_path("set volume to 35%", reg, assistant_name="Jarvis")
     assert vol is not None
@@ -279,7 +290,7 @@ def test_engine_records_local_route_meta() -> None:
         fast_path_enabled=True,
     )
     reply = engine.handle_turn("hi dude")
-    assert "Jarvis" in reply
+    assert len(reply.split()) <= 6
     assert engine.last_turn_meta is not None
     assert engine.last_turn_meta.route == "local"
     assert engine.last_turn_meta.duration_ms < 500

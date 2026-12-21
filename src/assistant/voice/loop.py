@@ -12,6 +12,7 @@ from assistant.config import load_settings
 from assistant.engine import AssistantEngine
 from assistant.llm import GeminiProvider, OllamaProvider
 from assistant.logger import ConversationLogger
+from assistant.ollama_manager import OllamaServerManager
 from assistant.tools import build_default_registry
 from assistant.voice.audio_io import list_input_devices, play_chime, record_until_silence
 from assistant.voice.hotkey import GlobalHotkeyListener
@@ -149,8 +150,9 @@ class VoiceLoop:
                 self._tts.speak(spoken, stop_event=self._stop_speech)
                 tts_ms = round((time.monotonic() - t_tts) * 1000)
                 ttfa = getattr(self._tts, "last_ttfa_ms", None)
+                backend = getattr(self._tts, "last_backend_name", type(self._tts).__name__)
                 ttfa_str = f"ttfa {ttfa}ms | " if ttfa is not None else ""
-                print(f"  [tts {ttfa_str}finished in {tts_ms}ms]")
+                print(f"  [tts {backend} | {ttfa_str}finished in {tts_ms}ms]")
             return reply
         finally:
             self._state = "IDLE"
@@ -206,6 +208,17 @@ def main(argv: list[str] | None = None) -> int:
         if has_gemini_key and settings.llm_provider in {"hybrid", "gemini"}
         else None
     )
+    ollama_manager: OllamaServerManager | None = None
+    if settings.llm_provider in {"hybrid", "ollama"}:
+        ollama_manager = OllamaServerManager(
+            base_url=settings.ollama_base_url,
+            model=settings.ollama_model,
+            llm_library=settings.ollama_llm_library,
+            keep_alive=settings.ollama_keep_alive,
+            auto_start=settings.ollama_auto_start,
+        )
+        ollama_manager.ensure_running()
+
     local_provider = (
         OllamaProvider(
             base_url=settings.ollama_base_url,
@@ -223,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         local_provider=local_provider,
         provider_mode=settings.llm_provider,
         assistant_name=settings.assistant_name,
+        persona=settings.assistant_persona,
         max_tool_rounds=settings.max_tool_rounds,
         logger=logger,
         fast_model=settings.fast_model,
@@ -239,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
             model_name=settings.stt_model,
             device=settings.stt_device,
             compute_type=settings.stt_compute_type,
+            assistant_name=settings.assistant_name,
         )
         tts = build_tts_provider(
             provider=settings.tts_provider,
@@ -315,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         hotkey.stop()
+        if ollama_manager is not None:
+            ollama_manager.stop()
 
 
 if __name__ == "__main__":

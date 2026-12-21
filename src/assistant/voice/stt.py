@@ -18,10 +18,21 @@ class FasterWhisperSTT:
         model_name: str = "base.en",
         device: str = "cpu",
         compute_type: str = "int8",
+        *,
+        assistant_name: str = "Victor",
+        beam_size: int = 3,
     ) -> None:
         self._model_name = model_name
         self._device = device
         self._compute_type = compute_type
+        self._beam_size = max(1, beam_size)
+        self._initial_prompt = (
+            f"Hey {assistant_name}. {assistant_name}, open Chrome, VS Code, Notepad, Settings, "
+            "Sticky Notes, Spotify, File Explorer, Calculator, Task Manager, GitHub. "
+            "Check CPU, RAM, disk, battery, processes, subprocesses, C drive, Downloads, AppData, "
+            "volume, mute, unmute, play, pause, next track, clipboard, minimize, maximize, "
+            "lock PC, save a note."
+        )
         self._model: object | None = None
 
     def _ensure_loaded(self) -> object:
@@ -53,10 +64,15 @@ class FasterWhisperSTT:
         if samples.size == 0:
             return ""
 
+        # Pad 150ms of trailing silence so Whisper doesn't clip final syllables (e.g. "Victor").
+        pad = np.zeros(int(sample_rate * 0.15), dtype=np.float32)
+        samples = np.concatenate([samples, pad])
+
         segments, _ = model.transcribe(  # type: ignore[attr-defined]
             samples,
-            beam_size=1,
-            best_of=1,
+            beam_size=self._beam_size,
+            best_of=self._beam_size,
+            initial_prompt=self._initial_prompt,
             vad_filter=False,  # Silero VAD already trimmed silence during capture.
             without_timestamps=True,
             condition_on_previous_text=False,

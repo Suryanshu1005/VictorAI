@@ -8,6 +8,7 @@ from assistant.config import load_settings
 from assistant.engine import AssistantEngine
 from assistant.llm import GeminiProvider, OllamaProvider
 from assistant.logger import ConversationLogger
+from assistant.ollama_manager import OllamaServerManager
 from assistant.tools import build_default_registry
 
 
@@ -72,6 +73,17 @@ def main() -> int:
         if has_gemini_key and settings.llm_provider in {"hybrid", "gemini"}
         else None
     )
+    ollama_manager: OllamaServerManager | None = None
+    if settings.llm_provider in {"hybrid", "ollama"}:
+        ollama_manager = OllamaServerManager(
+            base_url=settings.ollama_base_url,
+            model=settings.ollama_model,
+            llm_library=settings.ollama_llm_library,
+            keep_alive=settings.ollama_keep_alive,
+            auto_start=settings.ollama_auto_start,
+        )
+        ollama_manager.ensure_running()
+
     local_provider = (
         OllamaProvider(
             base_url=settings.ollama_base_url,
@@ -105,6 +117,7 @@ def main() -> int:
         local_provider=local_provider,
         provider_mode=settings.llm_provider,
         assistant_name=settings.assistant_name,
+        persona=settings.assistant_persona,
         max_tool_rounds=settings.max_tool_rounds,
         logger=logger,
         fast_model=settings.fast_model,
@@ -232,6 +245,9 @@ def main() -> int:
             if header_printed:
                 print()
             print(f"  [error] Request failed: {exc}", file=sys.stderr)
+    # Clean up Ollama if we launched it.
+    if ollama_manager is not None:
+        ollama_manager.stop()
 
 
 if __name__ == "__main__":

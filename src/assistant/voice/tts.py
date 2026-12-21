@@ -76,8 +76,31 @@ def _decode_mp3_to_pcm(mp3_bytes: bytes, target_rate: int = 24000) -> tuple[obje
     return np.concatenate(chunks, axis=0).astype(np.float32), target_rate
 
 
+def _parse_voice_spec(voice_spec: str) -> list[tuple[str, float]]:
+    """Parse a single voice ('am_michael') or weighted blend ('am_michael:0.7,bm_george:0.3')."""
+    parts = [p.strip() for p in voice_spec.split(",") if p.strip()]
+    if not parts:
+        return [("am_michael", 1.0)]
+
+    parsed: list[tuple[str, float]] = []
+    for part in parts:
+        if ":" in part:
+            name, raw_w = part.split(":", 1)
+            try:
+                weight = max(0.01, float(raw_w.strip()))
+            except ValueError:
+                weight = 1.0
+            parsed.append((name.strip(), weight))
+        else:
+            parsed.append((part, 1.0))
+
+    total = sum(w for _, w in parsed)
+    return [(name, w / total) for name, w in parsed]
+
+
 def _voice_to_lang(voice: str) -> str:
-    prefix = voice.strip().lower()[:2]
+    primary_name = _parse_voice_spec(voice)[0][0]
+    prefix = primary_name.strip().lower()[:2]
     if prefix in {"bf", "bm"}:
         return "en-gb"
     return "en-us"
@@ -92,13 +115,18 @@ class KokoroTTSProvider:
         speed: float = 1.05,
         model_path: Path = DEFAULT_KOKORO_MODEL,
         voices_path: Path = DEFAULT_KOKORO_VOICES,
+        sentence_pause: float = 0.18,
+        clause_pause: float = 0.07,
     ) -> None:
-        self._voice = voice
+        self._voice_spec = voice
         self._speed = speed
         self._lang = _voice_to_lang(voice)
         self._model_path = model_path
         self._voices_path = voices_path
+        self._sentence_pause = sentence_pause
+        self._clause_pause = clause_pause
         self._kokoro: object | None = None
+        self._resolved_voice: object | None = None
         self.last_ttfa_ms: int | None = None
 
     def _ensure_loaded(self) -> object:
@@ -109,8 +137,25 @@ class KokoroTTSProvider:
                 )
             from kokoro_onnx import Kokoro
 
-            print(f"  [voice] Loading local Kokoro TTS model ({self._voice})...")
-            self._kokoro = Kokoro(str(self._model_path), str(self._voices_path))
+            spec = _parse_voice_spec(self._voice_spec)
+            label = (
+                spec[0][0]
+                if len(spec) == 1
+                else " + ".join(f"{n}({round(w*100)}%)" for n, w in spec)
+            )
+            print(f"  [voice] Loading local Kokoro TTS model ({label})...")
+            kokoro = Kokoro(str(self._model_path), str(self._voices_path))
+            if len(spec) == 1:
+                self._resolved_voice = spec[0][0]
+            else:
+                import numpy as np
+
+                blend = None
+                for name, weight in spec:
+                    style = np.asarray(kokoro.get_voice_style(name), dtype=np.float32) * weight
+                    blend = style if blend is None else blend + style
+                self._resolved_voice = blend.astype(np.float32)  # type: ignore[union-attr]
+            self._kokoro = kokoro
         return self._kokoro
 
     def preload(self) -> None:
@@ -123,11 +168,15 @@ class KokoroTTSProvider:
 
     def _synthesize(self, text: str) -> tuple[object, int]:
         kokoro = self._ensure_loaded()
+        voice = self._resolved_voice if self._resolved_voice is not None else self._voice_spec
         return kokoro.create(  # type: ignore[attr-defined]
             text,
-            voice=self._voice,
+            voice=voice,
             speed=self._speed,
             lang=self._lang,
+            sentence_pause=self._sentence_pause,
+            clause_pause=self._clause_pause,
+            trim=True,
         )
 
     def speak(self, text: str, stop_event: threading.Event | None = None) -> None:
@@ -287,6 +336,13 @@ class FallbackTTS:
     def last_ttfa_ms(self) -> int | None:
         return getattr(self._last_used, "last_ttfa_ms", None)
 
+    @property
+    def last_backend_name(self) -> str:
+        inner = getattr(self._last_used, "last_backend_name", None)
+        if isinstance(inner, str) and inner:
+            return inner
+        return type(self._last_used).__name__
+
     def speak(self, text: str, stop_event: threading.Event | None = None) -> None:
         try:
             self._last_used = self._primary
@@ -294,7 +350,9 @@ class FallbackTTS:
         except Exception as exc:
             if stop_event is not None and stop_event.is_set():
                 return
-            print(f"  [voice] Primary TTS failed ({type(exc).__name__}); using fallback voice.")
+            print(
+                f"  [voice] Primary TTS failed ({type(exc).__name__}: {exc}); using fallback voice."
+            )
             self._last_used = self._fallback
             self._fallback.speak(text, stop_event=stop_event)
 

@@ -80,3 +80,15 @@ def test_kokoro_voice_lang_and_fallback() -> None:
     tts.speak("Hello local fallback")
     assert spoken == ["Hello local fallback"]
     assert tts.last_ttfa_ms == 42
+
+
+def test_parse_voice_spec_single_and_blend() -> None:
+    from assistant.voice.tts import _parse_voice_spec
+
+    assert _parse_voice_spec("am_michael") == [("am_michael", 1.0)]
+    blend = _parse_voice_spec("am_michael:0.7, bm_george:0.3")
+    assert len(blend) == 2
+    assert blend[0][0] == "am_michael"
+    assert abs(blend[0][1] - 0.7) < 1e-6
+    assert blend[1][0] == "bm_george"
+    assert abs(blend[1][1] - 0.3) < 1e-6
