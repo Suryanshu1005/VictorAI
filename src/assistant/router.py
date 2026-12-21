@@ -33,7 +33,7 @@ _DEEP_KEYWORDS = (
 )
 
 _GREETING_RE = re.compile(
-    r"^(hi|hey|hello|yo|sup|hola|good\s+(morning|afternoon|evening))(\s+(dude|bro|buddy|man|jarvis|assistant|there))?[!?.]*$",
+    r"^(hi|hey|hello|yo|sup|hola|good\s+(morning|afternoon|evening))(\s+(dude|bro|buddy|man|victor|assistant|there))?[!?.]*$",
     re.IGNORECASE,
 )
 _SET_VOLUME_RE = re.compile(
@@ -72,6 +72,12 @@ class RouteChoice:
     thinking_level: str
 
 
+def is_deep_query(user_text: str) -> bool:
+    """Return True when a prompt needs the stronger cloud model and full storage tools."""
+    lowered = user_text.strip().lower()
+    return len(lowered) > 160 or any(keyword in lowered for keyword in _DEEP_KEYWORDS)
+
+
 def choose_model_route(
     user_text: str,
     *,
@@ -81,8 +87,7 @@ def choose_model_route(
     deep_thinking: str,
 ) -> RouteChoice:
     """Pick fast Flash-Lite vs deeper model based on prompt complexity."""
-    lowered = user_text.strip().lower()
-    if len(lowered) > 160 or any(keyword in lowered for keyword in _DEEP_KEYWORDS):
+    if is_deep_query(user_text):
         return RouteChoice(tier="deep", model=deep_model, thinking_level=deep_thinking)
     return RouteChoice(tier="fast", model=fast_model, thinking_level=fast_thinking)
 

@@ -27,11 +27,13 @@ In Phase 1, you type natural-language commands in the terminal and the assistant
 - `/reset` — clear conversation memory
 - `/exit` — quit
 
-## Latency & Routing
-The assistant uses a 3-tier hybrid router plus streaming:
-1. **`local` fast path (`<20 ms`, 0 tokens):** greetings, volume/mute, open allowlisted app, PC status, and lock PC (still confirmation-gated).
-2. **`fast` LLM route (`FAST_MODEL=gemini-3.5-flash-lite`, `THINKING_LEVEL=minimal`):** everyday natural-language commands with streaming.
-3. **`deep` LLM route (`GEMINI_MODEL=gemini-3.6-flash`, `DEEP_THINKING_LEVEL=low`):** storage cleanup, disk analysis, and complex multi-step questions.
+## Providers, Latency & Routing
+VictorAI uses a provider-agnostic `LLMProvider` interface (`GeminiProvider` + local `OllamaProvider`) with a 3-tier hybrid router and streaming:
+1. **`local` rules (`<20 ms`, 0 tokens):** greetings, volume/mute, open allowlisted app, PC status, and lock PC (still confirmation-gated).
+2. **`local_llm` via Ollama (`OLLAMA_MODEL=qwen2.5:3b`, free/offline):** everyday OS paraphrases & simple commands using a compact 10-tool subset. Falls back automatically to Gemini if Ollama is offline.
+3. **`deep` via Gemini (`GEMINI_MODEL=gemini-3.6-flash`, `DEEP_THINKING_LEVEL=low`):** storage cleanup, disk analysis, and complex multi-step questions with all 16 tools.
+
+Set `LLM_PROVIDER` in `.env` to `hybrid` (default), `ollama` (100% local, no API key needed), or `gemini` (cloud only).
 
 All prompts, tool calls, tool results, replies, routes, `ttft_ms`, `duration_ms`, errors, and resets are logged to `data/conversations.jsonl` (configurable via `LOG_FILE` in `.env`).
 
@@ -54,3 +56,22 @@ All prompts, tool calls, tool results, replies, routes, `ttft_ms`, `duration_ms`
 ```powershell
 uv run pytest -v
 ```
+
+## Phase 2: Push-to-Talk Voice Mode
+Install the optional voice dependencies (keeps the base CLI install lightweight):
+```powershell
+uv sync --extra voice
+```
+List your microphones:
+```powershell
+uv run assistant-voice --list-mics
+```
+Start voice mode (default hotkey: **`Ctrl+Space`**, also accepts `Enter` in the console):
+```powershell
+uv run assistant-voice
+```
+- Press `Ctrl+Space` to start listening (auto-stops when you pause via VAD; pass `--mic <index>` or set `VOICE_MIC_INDEX` if needed).
+- Press `Ctrl+Space` while VictorAI is speaking to interrupt (barge-in).
+- **TTS:** defaults to **local `kokoro-onnx`** (`am_michael`, 0 VRAM, fast CPU ONNX — auto-falls back to `edge-tts` streaming → offline Windows SAPI5). Set `TTS_PROVIDER=kokoro | edge | sapi5` in `.env`.
+- Sensitive actions (`clean_cache`, `move_to_recycle_bin`, `lock_workstation`) ask for spoken `"yes"` / `"confirm"` and cancel safely on silence or unclear speech.
+- All voice turns use the same `AssistantEngine` and log straight to `data/conversations.jsonl`.

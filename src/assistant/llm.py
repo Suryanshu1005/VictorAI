@@ -6,39 +6,67 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+import requests
+
 TextDeltaFn = Callable[[str], None]
 
 
-@dataclass
-class FunctionCallData:
-    type: str = "function_call"
-    id: str = ""
-    name: str = ""
+@dataclass(frozen=True)
+class ToolCall:
+    """Provider-agnostic tool call request emitted by an LLM."""
+
+    id: str
+    name: str
     arguments: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ToolResult:
+    """Provider-agnostic tool execution result sent back to an LLM."""
+
+    call_id: str
+    name: str
+    result: dict[str, Any]
+
+
 @dataclass
-class InteractionResult:
-    id: str | None
-    steps: list[Any] = field(default_factory=list)
-    output_text: str = ""
+class LLMResponse:
+    """Provider-agnostic response returned by any LLMProvider."""
+
+    text: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    interaction_id: str | None = None
     ttft_ms: int | None = None
 
 
-class LLMClient(Protocol):
-    """Minimal protocol for backends compatible with AssistantEngine."""
+class LLMProvider(Protocol):
+    """Unified interface for cloud and local LLM backends (owns its own history)."""
 
-    def create_interaction(
+    def reset(self) -> None: ...
+
+    def is_available(self) -> bool: ...
+
+    def send_user(
         self,
-        input_payload: str | list[dict[str, Any]],
+        text: str,
+        *,
         tools: list[dict[str, Any]],
         system_instruction: str,
-        previous_interaction_id: str | None = None,
-        *,
         model: str | None = None,
         thinking_level: str | None = None,
         on_text_delta: TextDeltaFn | None = None,
-    ) -> Any: ...
+    ) -> LLMResponse: ...
+
+    def send_tool_results(
+        self,
+        results: list[ToolResult],
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> LLMResponse: ...
 
 
 def _parse_json_args(raw: str | dict[str, Any] | None) -> dict[str, Any]:
@@ -54,146 +82,445 @@ def _parse_json_args(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     return {}
 
 
-class GeminiClient:
-    """Adapter around the current google-genai Interactions API with streaming & thinking control."""
+class GeminiProvider:
+    """Low-latency google-genai provider using models.generate_content (client-side history)."""
 
     def __init__(
         self,
         api_key: str,
-        model: str,
+        model: str = "gemini-3.6-flash",
         thinking_level: str = "minimal",
         stream_enabled: bool = True,
+        max_history_contents: int = 24,
     ) -> None:
         from google import genai
+        from google.genai import types
 
         self._client = genai.Client(api_key=api_key)
+        self._types = types
         self._default_model = model
         self._default_thinking_level = thinking_level
         self._stream_enabled = stream_enabled
+        self._max_history = max(6, max_history_contents)
+        self._contents: list[Any] = []
+        self._tool_cache_key: tuple[str, ...] | None = None
+        self._cached_tools: list[Any] | None = None
 
-    def create_interaction(
+    def reset(self) -> None:
+        self._contents.clear()
+
+    def is_available(self) -> bool:
+        return True
+
+    def _trim_history(self) -> None:
+        if len(self._contents) <= self._max_history:
+            return
+        trimmed = self._contents[-self._max_history :]
+        # Start on a normal user text turn so function_call / function_response stay paired.
+        for idx, item in enumerate(trimmed):
+            role = getattr(item, "role", None)
+            parts = getattr(item, "parts", None) or []
+            if role == "user" and any(getattr(p, "text", None) for p in parts):
+                self._contents = trimmed[idx:]
+                return
+        self._contents = trimmed
+
+    def _build_tools(self, tools: list[dict[str, Any]]) -> list[Any] | None:
+        if not tools:
+            return None
+        key = tuple(t["name"] for t in tools)
+        if self._tool_cache_key == key and self._cached_tools is not None:
+            return self._cached_tools
+
+        types = self._types
+        declarations = [
+            types.FunctionDeclaration(
+                name=t["name"],
+                description=t.get("description", ""),
+                parameters=t.get("parameters", {"type": "object", "properties": {}}),
+            )
+            for t in tools
+        ]
+        built = [types.Tool(function_declarations=declarations)]
+        self._tool_cache_key = key
+        self._cached_tools = built
+        return built
+
+    def _build_config(
         self,
-        input_payload: str | list[dict[str, Any]],
+        *,
         tools: list[dict[str, Any]],
         system_instruction: str,
-        previous_interaction_id: str | None = None,
-        *,
-        model: str | None = None,
-        thinking_level: str | None = None,
-        on_text_delta: TextDeltaFn | None = None,
+        thinking_level: str | None,
     ) -> Any:
-        chosen_model = model or self._default_model
+        types = self._types
         chosen_thinking = (
             self._default_thinking_level if thinking_level is None else thinking_level
         )
-
-        kwargs: dict[str, Any] = {
-            "model": chosen_model,
-            "input": input_payload,
-            "tools": tools,  # Resend tools on every turn (not persisted server-side).
+        cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_instruction,
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
+        built_tools = self._build_tools(tools)
+        if built_tools is not None:
+            cfg_kwargs["tools"] = built_tools
         if chosen_thinking:
-            kwargs["generation_config"] = {"thinking_level": chosen_thinking}
-        if previous_interaction_id:
-            kwargs["previous_interaction_id"] = previous_interaction_id
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=chosen_thinking)
+        return types.GenerateContentConfig(**cfg_kwargs)
+
+    def send_user(
+        self,
+        text: str,
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> LLMResponse:
+        types = self._types
+        self._contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+        self._trim_history()
+        return self._invoke(
+            tools=tools,
+            system_instruction=system_instruction,
+            model=model,
+            thinking_level=thinking_level,
+            on_text_delta=on_text_delta,
+        )
+
+    def send_tool_results(
+        self,
+        results: list[ToolResult],
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> LLMResponse:
+        types = self._types
+        parts = [
+            types.Part.from_function_response(name=item.name, response=item.result)
+            for item in results
+        ]
+        self._contents.append(types.Content(role="user", parts=parts))
+        return self._invoke(
+            tools=tools,
+            system_instruction=system_instruction,
+            model=model,
+            thinking_level=thinking_level,
+            on_text_delta=on_text_delta,
+        )
+
+    def _invoke(
+        self,
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None,
+        thinking_level: str | None,
+        on_text_delta: TextDeltaFn | None,
+    ) -> LLMResponse:
+        chosen_model = model or self._default_model
+        config = self._build_config(
+            tools=tools,
+            system_instruction=system_instruction,
+            thinking_level=thinking_level,
+        )
 
         if self._stream_enabled and on_text_delta is not None:
-            return self._stream_interaction(kwargs, on_text_delta)
+            return self._stream_generate(chosen_model, config, on_text_delta)
 
-        return self._client.interactions.create(**kwargs)
+        raw = self._client.models.generate_content(
+            model=chosen_model,
+            contents=self._contents,
+            config=config,
+        )
+        candidates = getattr(raw, "candidates", None) or []
+        content = getattr(candidates[0], "content", None) if candidates else None
+        if content is not None:
+            self._contents.append(content)
 
-    def _stream_interaction(
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for idx, part in enumerate(getattr(content, "parts", None) or []):
+            if getattr(part, "thought", False):
+                continue
+            part_text = getattr(part, "text", None)
+            if part_text:
+                text_parts.append(part_text)
+            fc = getattr(part, "function_call", None)
+            if fc is not None and getattr(fc, "name", None):
+                tool_calls.append(
+                    ToolCall(
+                        id=str(getattr(fc, "id", None) or f"gc_{idx}"),
+                        name=str(fc.name),
+                        arguments=_parse_json_args(getattr(fc, "args", None)),
+                    )
+                )
+
+        return LLMResponse(
+            text="".join(text_parts).strip(),
+            tool_calls=tool_calls,
+            interaction_id=getattr(raw, "response_id", None),
+        )
+
+    def _stream_generate(
         self,
-        kwargs: dict[str, Any],
+        model: str,
+        config: Any,
         on_text_delta: TextDeltaFn,
-    ) -> InteractionResult:
+    ) -> LLMResponse:
         started = time.monotonic()
         first_token_ms: int | None = None
-        interaction_id: str | None = None
         text_parts: list[str] = []
+        model_parts: list[Any] = []
+        tool_calls: list[ToolCall] = []
+        response_id: str | None = None
 
-        # Track tool calls by event index to support parallel streamed function calls.
-        calls_by_index: dict[int, dict[str, Any]] = {}
-        completed_steps: list[Any] = []
-
-        stream = self._client.interactions.create(**kwargs, stream=True)
-        for event in stream:
-            event_type = getattr(event, "event_type", None)
-
-            if event_type == "interaction.created":
-                interaction = getattr(event, "interaction", None)
-                interaction_id = getattr(interaction, "id", interaction_id)
-
-            elif event_type == "step.start":
-                idx = getattr(event, "index", 0)
-                step = getattr(event, "step", None)
-                step_type = getattr(step, "type", None)
-                if step_type == "function_call":
-                    calls_by_index[idx] = {
-                        "id": str(getattr(step, "id", "")),
-                        "name": str(getattr(step, "name", "")),
-                        "args_dict": _parse_json_args(getattr(step, "arguments", None)),
-                        "args_buf": "",
-                    }
-                elif step_type == "model_output":
-                    for item in getattr(step, "content", None) or []:
-                        if getattr(item, "type", None) == "text":
-                            chunk = getattr(item, "text", "") or ""
-                            if chunk:
-                                if first_token_ms is None:
-                                    first_token_ms = round((time.monotonic() - started) * 1000)
-                                text_parts.append(chunk)
-                                on_text_delta(chunk)
-
-            elif event_type == "step.delta":
-                idx = getattr(event, "index", 0)
-                delta = getattr(event, "delta", None)
-                delta_type = getattr(delta, "type", None)
-                if delta_type == "text":
-                    chunk = getattr(delta, "text", "") or ""
-                    if chunk:
-                        if first_token_ms is None:
-                            first_token_ms = round((time.monotonic() - started) * 1000)
-                        text_parts.append(chunk)
-                        on_text_delta(chunk)
-                elif delta_type == "arguments_delta":
-                    entry = calls_by_index.setdefault(
-                        idx, {"id": "", "name": "", "args_dict": {}, "args_buf": ""}
+        stream = self._client.models.generate_content_stream(
+            model=model,
+            contents=self._contents,
+            config=config,
+        )
+        for chunk in stream:
+            if response_id is None:
+                response_id = getattr(chunk, "response_id", None)
+            candidates = getattr(chunk, "candidates", None) or []
+            if not candidates:
+                continue
+            content = getattr(candidates[0], "content", None)
+            for part in getattr(content, "parts", None) or []:
+                model_parts.append(part)
+                if getattr(part, "thought", False):
+                    continue
+                part_text = getattr(part, "text", None)
+                if part_text:
+                    if first_token_ms is None:
+                        first_token_ms = round((time.monotonic() - started) * 1000)
+                    text_parts.append(part_text)
+                    on_text_delta(part_text)
+                fc = getattr(part, "function_call", None)
+                if fc is not None and getattr(fc, "name", None):
+                    tool_calls.append(
+                        ToolCall(
+                            id=str(getattr(fc, "id", None) or f"gc_{len(tool_calls)}"),
+                            name=str(fc.name),
+                            arguments=_parse_json_args(getattr(fc, "args", None)),
+                        )
                     )
-                    entry["args_buf"] += getattr(delta, "arguments", "") or ""
 
-            elif event_type == "interaction.completed":
-                interaction = getattr(event, "interaction", None)
-                if interaction is not None:
-                    interaction_id = getattr(interaction, "id", interaction_id)
-                    completed_steps = list(getattr(interaction, "steps", None) or [])
+        if model_parts:
+            self._contents.append(self._types.Content(role="model", parts=model_parts))
 
-        # Build normalized function_call list (prefer streamed calls, fallback to completed_steps).
-        steps: list[Any] = []
-        if calls_by_index:
-            for idx in sorted(calls_by_index.keys()):
-                entry = calls_by_index[idx]
-                args = (
-                    _parse_json_args(entry["args_buf"])
-                    if entry["args_buf"].strip()
-                    else entry["args_dict"]
+        return LLMResponse(
+            text="".join(text_parts).strip(),
+            tool_calls=tool_calls,
+            interaction_id=response_id,
+            ttft_ms=first_token_ms,
+        )
+
+
+class OllamaProvider:
+    """Local Ollama /api/chat adapter with streaming, tool calling, and client-side history."""
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        model: str = "qwen2.5:3b",
+        keep_alive: str = "10m",
+        stream_enabled: bool = True,
+        max_history_messages: int = 20,
+        request_timeout: float = 20.0,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._default_model = model
+        self._keep_alive = keep_alive
+        self._stream_enabled = stream_enabled
+        self._max_history = max(4, max_history_messages)
+        self._request_timeout = request_timeout
+        self._messages: list[dict[str, Any]] = []
+        self._availability_cache: tuple[float, bool] | None = None
+
+    def reset(self) -> None:
+        self._messages.clear()
+
+    def is_available(self) -> bool:
+        now = time.monotonic()
+        if self._availability_cache is not None and now - self._availability_cache[0] < 10.0:
+            return self._availability_cache[1]
+
+        available = False
+        try:
+            resp = requests.get(f"{self._base_url}/api/tags", timeout=0.6)
+            if resp.ok:
+                data = resp.json()
+                models = [m.get("name", "") for m in data.get("models", [])]
+                target = self._default_model
+                available = any(
+                    m == target or m == f"{target}:latest" or m.split(":")[0] == target
+                    for m in models
                 )
-                steps.append(
-                    FunctionCallData(
-                        id=entry["id"],
-                        name=entry["name"],
-                        arguments=args,
-                    )
-                )
+        except Exception:
+            available = False
+
+        self._availability_cache = (now, available)
+        return available
+
+    def invalidate_availability_cache(self) -> None:
+        self._availability_cache = None
+
+    def _trim_history(self) -> None:
+        if len(self._messages) <= self._max_history:
+            return
+        # Keep the most recent messages starting from a user turn so tool messages stay paired.
+        trimmed = self._messages[-self._max_history :]
+        for idx, msg in enumerate(trimmed):
+            if msg.get("role") == "user":
+                self._messages = trimmed[idx:]
+                return
+        self._messages = trimmed
+
+    @staticmethod
+    def _to_ollama_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                },
+            }
+            for t in tools
+        ]
+
+    def send_user(
+        self,
+        text: str,
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> LLMResponse:
+        self._messages.append({"role": "user", "content": text})
+        self._trim_history()
+        return self._chat(
+            tools=tools,
+            system_instruction=system_instruction,
+            model=model,
+            on_text_delta=on_text_delta,
+        )
+
+    def send_tool_results(
+        self,
+        results: list[ToolResult],
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> LLMResponse:
+        for item in results:
+            self._messages.append(
+                {
+                    "role": "tool",
+                    "content": json.dumps(item.result),
+                }
+            )
+        return self._chat(
+            tools=tools,
+            system_instruction=system_instruction,
+            model=model,
+            on_text_delta=on_text_delta,
+        )
+
+    def _chat(
+        self,
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None,
+        on_text_delta: TextDeltaFn | None,
+    ) -> LLMResponse:
+        started = time.monotonic()
+        first_token_ms: int | None = None
+        use_stream = self._stream_enabled and on_text_delta is not None
+
+        payload: dict[str, Any] = {
+            "model": model or self._default_model,
+            "messages": [{"role": "system", "content": system_instruction}, *self._messages],
+            "stream": use_stream,
+            "keep_alive": self._keep_alive,
+            "options": {"temperature": 0.2, "num_ctx": 2048},
+        }
+        if tools:
+            payload["tools"] = self._to_ollama_tools(tools)
+
+        try:
+            resp = requests.post(
+                f"{self._base_url}/api/chat",
+                json=payload,
+                stream=use_stream,
+                timeout=self._request_timeout,
+            )
+            resp.raise_for_status()
+        except Exception:
+            self.invalidate_availability_cache()
+            raise
+
+        text_parts: list[str] = []
+        raw_tool_calls: list[dict[str, Any]] = []
+
+        if use_stream:
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                chunk_obj = json.loads(line)
+                if chunk_obj.get("error"):
+                    raise RuntimeError(str(chunk_obj["error"]))
+                message = chunk_obj.get("message") or {}
+                content = message.get("content") or ""
+                if content:
+                    if first_token_ms is None:
+                        first_token_ms = round((time.monotonic() - started) * 1000)
+                    text_parts.append(content)
+                    on_text_delta(content)  # type: ignore[misc]
+                if message.get("tool_calls"):
+                    raw_tool_calls.extend(message["tool_calls"])
         else:
-            steps = [
-                step for step in completed_steps if getattr(step, "type", None) == "function_call"
-            ]
+            data = resp.json()
+            if data.get("error"):
+                raise RuntimeError(str(data["error"]))
+            message = data.get("message") or {}
+            content = message.get("content") or ""
+            if content:
+                text_parts.append(content)
+            if message.get("tool_calls"):
+                raw_tool_calls.extend(message["tool_calls"])
 
-        return InteractionResult(
-            id=interaction_id,
-            steps=steps,
-            output_text="".join(text_parts),
+        full_text = "".join(text_parts)
+        tool_calls: list[ToolCall] = []
+        for idx, tc in enumerate(raw_tool_calls):
+            fn = tc.get("function") or {}
+            name = str(fn.get("name", ""))
+            if not name:
+                continue
+            args = _parse_json_args(fn.get("arguments"))
+            tool_calls.append(ToolCall(id=f"ollama_{idx}", name=name, arguments=args))
+
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": full_text}
+        if raw_tool_calls:
+            assistant_msg["tool_calls"] = raw_tool_calls
+        self._messages.append(assistant_msg)
+
+        return LLMResponse(
+            text=full_text.strip(),
+            tool_calls=tool_calls,
+            interaction_id=None,
             ttft_ms=first_token_ms,
         )

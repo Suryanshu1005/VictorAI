@@ -1,27 +1,28 @@
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from assistant.llm import LLMClient, TextDeltaFn
+from assistant.llm import LLMProvider, LLMResponse, TextDeltaFn, ToolResult
 from assistant.logger import ConversationLogger
 from assistant.registry import ConfirmFn, ToolRegistry
-from assistant.router import choose_model_route, try_local_fast_path
+from assistant.router import is_deep_query, try_local_fast_path
+from assistant.tools import LOCAL_LLM_TOOLS
 
 ToolEventFn = Callable[[str, dict[str, Any], dict[str, Any]], None]
 
 
 @dataclass(frozen=True)
 class TurnMeta:
-    route: str  # "local" | "fast" | "deep"
+    route: str  # "local" | "local_llm" | "fast" | "deep"
     model: str
     thinking_level: str
     duration_ms: int
     ttft_ms: int | None = None
     streamed: bool = False
+    fallback_note: str | None = None
 
 
 def default_system_instruction(assistant_name: str) -> str:
@@ -47,90 +48,230 @@ def default_system_instruction(assistant_name: str) -> str:
     )
 
 
-def _extract_function_calls(interaction: Any) -> list[Any]:
-    steps = getattr(interaction, "steps", None) or []
-    return [step for step in steps if getattr(step, "type", None) == "function_call"]
-
-
-def _extract_text(interaction: Any) -> str:
-    output_text = getattr(interaction, "output_text", None)
-    if isinstance(output_text, str) and output_text.strip():
-        return output_text.strip()
-
-    # Fallback: concatenate any text steps if output_text is empty.
-    parts: list[str] = []
-    for step in getattr(interaction, "steps", None) or []:
-        if getattr(step, "type", None) == "text":
-            text = getattr(step, "text", None)
-            if text:
-                parts.append(str(text))
-    return "\n".join(parts).strip()
+def local_system_instruction(assistant_name: str) -> str:
+    """Concise prompt tuned for small 3B-4B local models."""
+    return (
+        f"You are {assistant_name}, a concise Windows system assistant. "
+        "For OS actions (open apps/URLs, volume/mute, PC status, notes, list folders, lock PC), "
+        "call the matching tool instead of pretending you did it. "
+        "Keep answers short and clear."
+    )
 
 
 class AssistantEngine:
-    """UI- and voice-agnostic multi-turn tool-calling loop with hybrid routing & streaming."""
+    """Provider-agnostic multi-turn tool-calling engine with hybrid local/cloud routing."""
 
     def __init__(
         self,
-        llm: LLMClient,
         registry: ToolRegistry,
+        *,
+        cloud_provider: LLMProvider | None = None,
+        local_provider: LLMProvider | None = None,
+        provider_mode: str = "hybrid",  # "hybrid" | "ollama" | "gemini"
         assistant_name: str = "Jarvis",
         max_tool_rounds: int = 10,
         logger: ConversationLogger | None = None,
-        *,
-        fast_model: str | None = None,
-        deep_model: str | None = None,
+        fast_model: str = "gemini-3.5-flash-lite",
+        deep_model: str = "gemini-3.6-flash",
+        local_model: str = "qwen2.5:3b",
         fast_thinking: str = "minimal",
         deep_thinking: str = "low",
         fast_path_enabled: bool = True,
+        local_tool_names: frozenset[str] = LOCAL_LLM_TOOLS,
     ) -> None:
-        self._llm = llm
         self._registry = registry
+        self._cloud_provider = cloud_provider
+        self._local_provider = local_provider
+        self._provider_mode = provider_mode
         self._assistant_name = assistant_name
-        self._system_instruction = default_system_instruction(assistant_name)
+        self._cloud_instruction = default_system_instruction(assistant_name)
+        self._local_instruction = local_system_instruction(assistant_name)
         self._max_tool_rounds = max(1, max_tool_rounds)
         self._logger = logger
-        self._fast_model = fast_model or ""
-        self._deep_model = deep_model or fast_model or ""
+        self._fast_model = fast_model
+        self._deep_model = deep_model
+        self._local_model = local_model
         self._fast_thinking = fast_thinking
         self._deep_thinking = deep_thinking
         self._fast_path_enabled = fast_path_enabled
-        self.last_interaction_id: str | None = None
+        self._local_tool_names = local_tool_names
         self.last_turn_meta: TurnMeta | None = None
 
     def reset(self) -> None:
-        """Start a fresh conversation."""
-        self.last_interaction_id = None
+        """Clear conversation state across all configured providers."""
+        if self._cloud_provider is not None:
+            self._cloud_provider.reset()
+        if self._local_provider is not None:
+            self._local_provider.reset()
         if self._logger is not None:
             self._logger.log_reset()
 
-    def _call_llm(
+    def _select_provider(
+        self, user_text: str
+    ) -> tuple[LLMProvider, str, str, str, list[dict[str, Any]], str, str | None]:
+        """Choose (provider, route, model, thinking_level, tools, system_instruction, note)."""
+        deep = is_deep_query(user_text)
+
+        if self._provider_mode == "ollama":
+            if self._local_provider is None:
+                raise RuntimeError("Ollama provider is not configured.")
+            tools = self._registry.declarations(None if deep else self._local_tool_names)
+            instruction = self._cloud_instruction if deep else self._local_instruction
+            return (
+                self._local_provider,
+                "local_llm",
+                self._local_model,
+                "local",
+                tools,
+                instruction,
+                None,
+            )
+
+        if self._provider_mode == "gemini":
+            if self._cloud_provider is None:
+                raise RuntimeError("Gemini provider is not configured (missing GEMINI_API_KEY).")
+            if deep:
+                return (
+                    self._cloud_provider,
+                    "deep",
+                    self._deep_model,
+                    self._deep_thinking,
+                    self._registry.declarations(),
+                    self._cloud_instruction,
+                    None,
+                )
+            return (
+                self._cloud_provider,
+                "fast",
+                self._fast_model,
+                self._fast_thinking,
+                self._registry.declarations(),
+                self._cloud_instruction,
+                None,
+            )
+
+        # Hybrid mode: deep -> cloud Gemini; simple -> local Ollama (fallback to fast Gemini).
+        if deep and self._cloud_provider is not None:
+            return (
+                self._cloud_provider,
+                "deep",
+                self._deep_model,
+                self._deep_thinking,
+                self._registry.declarations(),
+                self._cloud_instruction,
+                None,
+            )
+
+        if self._local_provider is not None and self._local_provider.is_available():
+            tools = self._registry.declarations(None if deep else self._local_tool_names)
+            instruction = self._cloud_instruction if deep else self._local_instruction
+            return (
+                self._local_provider,
+                "local_llm",
+                self._local_model,
+                "local",
+                tools,
+                instruction,
+                None,
+            )
+
+        if self._cloud_provider is not None:
+            note = "Ollama unavailable — fell back to Gemini"
+            if deep:
+                return (
+                    self._cloud_provider,
+                    "deep",
+                    self._deep_model,
+                    self._deep_thinking,
+                    self._registry.declarations(),
+                    self._cloud_instruction,
+                    None,
+                )
+            return (
+                self._cloud_provider,
+                "fast",
+                self._fast_model,
+                self._fast_thinking,
+                self._registry.declarations(),
+                self._cloud_instruction,
+                note,
+            )
+
+        raise RuntimeError(
+            "No LLM provider available. Start Ollama with your local model or set GEMINI_API_KEY."
+        )
+
+    def _run_provider_loop(
         self,
         *,
-        input_payload: str | list[dict[str, Any]],
+        provider: LLMProvider,
+        user_text: str,
         tools: list[dict[str, Any]],
+        system_instruction: str,
         model: str,
         thinking_level: str,
+        started: float,
+        confirm_fn: ConfirmFn | None,
+        on_tool_event: ToolEventFn | None,
         on_text_delta: TextDeltaFn | None,
-    ) -> Any:
-        # Support simpler fake LLM clients in tests that omit optional keyword args.
-        try:
-            return self._llm.create_interaction(
-                input_payload=input_payload,
+        tool_trace: list[dict[str, Any]],
+    ) -> tuple[str, str | None, int | None, bool]:
+        streamed_any = False
+        first_ttft_ms: int | None = None
+
+        def _delta_wrapper(chunk: str) -> None:
+            nonlocal streamed_any, first_ttft_ms
+            if chunk:
+                streamed_any = True
+                if first_ttft_ms is None:
+                    first_ttft_ms = round((time.monotonic() - started) * 1000)
+                if on_text_delta is not None:
+                    on_text_delta(chunk)
+
+        delta_cb = _delta_wrapper if on_text_delta is not None else None
+
+        response: LLMResponse = provider.send_user(
+            user_text,
+            tools=tools,
+            system_instruction=system_instruction,
+            model=model,
+            thinking_level=thinking_level,
+            on_text_delta=delta_cb,
+        )
+        if first_ttft_ms is None:
+            first_ttft_ms = response.ttft_ms
+
+        rounds = 0
+        while rounds < self._max_tool_rounds:
+            if not response.tool_calls:
+                reply = response.text or "(No response text returned.)"
+                return reply, response.interaction_id, first_ttft_ms, streamed_any
+
+            rounds += 1
+            results: list[ToolResult] = []
+            for call in response.tool_calls:
+                result = self._registry.execute(call.name, call.arguments, confirm_fn=confirm_fn)
+                tool_trace.append({"name": call.name, "args": call.arguments, "result": result})
+                if on_tool_event is not None:
+                    on_tool_event(call.name, call.arguments, result)
+                results.append(ToolResult(call_id=call.id, name=call.name, result=result))
+
+            response = provider.send_tool_results(
+                results,
                 tools=tools,
-                system_instruction=self._system_instruction,
-                previous_interaction_id=self.last_interaction_id,
-                model=model or None,
+                system_instruction=system_instruction,
+                model=model,
                 thinking_level=thinking_level,
-                on_text_delta=on_text_delta,
+                on_text_delta=delta_cb,
             )
-        except TypeError:
-            return self._llm.create_interaction(
-                input_payload=input_payload,
-                tools=tools,
-                system_instruction=self._system_instruction,
-                previous_interaction_id=self.last_interaction_id,
-            )
+            if first_ttft_ms is None:
+                first_ttft_ms = response.ttft_ms
+
+        reply = (
+            response.text
+            or f"Stopped after reaching the max tool-call limit ({self._max_tool_rounds} rounds)."
+        )
+        return reply, response.interaction_id, first_ttft_ms, streamed_any
 
     def handle_turn(
         self,
@@ -139,10 +280,10 @@ class AssistantEngine:
         on_tool_event: ToolEventFn | None = None,
         on_text_delta: TextDeltaFn | None = None,
     ) -> str:
-        """Process one user command, execute any requested tools, and return the reply."""
+        """Process one user command using rule fast path, local LLM, or cloud Gemini."""
         started = time.monotonic()
 
-        # Tier 1: Zero-latency local fast path for unambiguous everyday commands.
+        # Tier 1: Zero-latency local rule fast path.
         if self._fast_path_enabled:
             fast = try_local_fast_path(
                 user_text,
@@ -175,139 +316,97 @@ class AssistantEngine:
                     )
                 return fast.reply
 
-        # Tier 2: Hybrid LLM route (fast Flash-Lite minimal vs deeper model low).
-        route = choose_model_route(
-            user_text,
-            fast_model=self._fast_model,
-            deep_model=self._deep_model,
-            fast_thinking=self._fast_thinking,
-            deep_thinking=self._deep_thinking,
+        # Tier 2 / 3: Select local Ollama vs cloud Gemini provider.
+        provider, route, model, thinking_level, tools, instruction, fallback_note = (
+            self._select_provider(user_text)
         )
-
         tool_trace: list[dict[str, Any]] = []
-        declarations = self._registry.declarations()
-        streamed_any = False
-        first_ttft_ms: int | None = None
-
-        def _delta_wrapper(chunk: str) -> None:
-            nonlocal streamed_any, first_ttft_ms
-            if chunk:
-                streamed_any = True
-                if first_ttft_ms is None:
-                    first_ttft_ms = round((time.monotonic() - started) * 1000)
-                if on_text_delta is not None:
-                    on_text_delta(chunk)
-
-        delta_cb = _delta_wrapper if on_text_delta is not None else None
 
         try:
-            interaction = self._call_llm(
-                input_payload=user_text,
-                tools=declarations,
-                model=route.model,
-                thinking_level=route.thinking_level,
-                on_text_delta=delta_cb,
+            reply, interaction_id, ttft_ms, streamed_any = self._run_provider_loop(
+                provider=provider,
+                user_text=user_text,
+                tools=tools,
+                system_instruction=instruction,
+                model=model,
+                thinking_level=thinking_level,
+                started=started,
+                confirm_fn=confirm_fn,
+                on_tool_event=on_tool_event,
+                on_text_delta=on_text_delta,
+                tool_trace=tool_trace,
             )
-            self.last_interaction_id = getattr(interaction, "id", None)
-            if first_ttft_ms is None:
-                first_ttft_ms = getattr(interaction, "ttft_ms", None)
-
-            rounds = 0
-            while rounds < self._max_tool_rounds:
-                function_calls = _extract_function_calls(interaction)
-                if not function_calls:
-                    reply = _extract_text(interaction) or "(No response text returned.)"
-                    duration_ms = round((time.monotonic() - started) * 1000)
-                    self.last_turn_meta = TurnMeta(
-                        route=route.tier,
-                        model=route.model,
-                        thinking_level=route.thinking_level,
-                        duration_ms=duration_ms,
-                        ttft_ms=first_ttft_ms,
-                        streamed=streamed_any,
-                    )
-                    if self._logger is not None:
-                        self._logger.log_turn(
-                            user_text=user_text,
-                            assistant_reply=reply,
-                            tool_calls=tool_trace,
-                            interaction_id=self.last_interaction_id,
-                            duration_ms=duration_ms,
-                            ttft_ms=first_ttft_ms,
-                            route=route.tier,
-                            model=route.model,
-                            thinking_level=route.thinking_level,
-                        )
-                    return reply
-
-                rounds += 1
-                function_results: list[dict[str, Any]] = []
-                for call in function_calls:
-                    name = str(getattr(call, "name", ""))
-                    raw_args = getattr(call, "arguments", None)
-                    args = dict(raw_args) if isinstance(raw_args, dict) else {}
-                    call_id = str(getattr(call, "id", ""))
-
-                    result = self._registry.execute(name, args, confirm_fn=confirm_fn)
-                    tool_trace.append({"name": name, "args": args, "result": result})
-                    if on_tool_event is not None:
-                        on_tool_event(name, args, result)
-
-                    function_results.append(
-                        {
-                            "type": "function_result",
-                            "name": name,
-                            "call_id": call_id,
-                            "result": [{"type": "text", "text": json.dumps(result)}],
-                        }
-                    )
-
-                interaction = self._call_llm(
-                    input_payload=function_results,
-                    tools=declarations,
-                    model=route.model,
-                    thinking_level=route.thinking_level,
-                    on_text_delta=delta_cb,
-                )
-                self.last_interaction_id = getattr(interaction, "id", None)
-                if first_ttft_ms is None:
-                    first_ttft_ms = getattr(interaction, "ttft_ms", None)
-
-            reply = (
-                _extract_text(interaction)
-                or f"Stopped after reaching the max tool-call limit ({self._max_tool_rounds} rounds)."
-            )
-            duration_ms = round((time.monotonic() - started) * 1000)
-            self.last_turn_meta = TurnMeta(
-                route=route.tier,
-                model=route.model,
-                thinking_level=route.thinking_level,
-                duration_ms=duration_ms,
-                ttft_ms=first_ttft_ms,
-                streamed=streamed_any,
-            )
-            if self._logger is not None:
-                self._logger.log_turn(
-                    user_text=user_text,
-                    assistant_reply=reply,
-                    tool_calls=tool_trace,
-                    interaction_id=self.last_interaction_id,
-                    duration_ms=duration_ms,
-                    ttft_ms=first_ttft_ms,
-                    route=route.tier,
-                    model=route.model,
-                    thinking_level=route.thinking_level,
-                )
-            return reply
         except Exception as exc:
-            if self._logger is not None:
-                self._logger.log_error(
-                    user_text=user_text,
-                    error=str(exc),
-                    tool_calls=tool_trace,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    route=route.tier,
-                    model=route.model,
-                    thinking_level=route.thinking_level,
-                )
-            raise
+            # In hybrid mode, gracefully fall back to Gemini if Ollama errors before executing tools.
+            if (
+                self._provider_mode == "hybrid"
+                and provider is self._local_provider
+                and self._cloud_provider is not None
+                and not tool_trace
+            ):
+                fallback_note = f"Ollama error ({type(exc).__name__}) — fell back to Gemini"
+                route = "deep" if is_deep_query(user_text) else "fast"
+                model = self._deep_model if route == "deep" else self._fast_model
+                thinking_level = self._deep_thinking if route == "deep" else self._fast_thinking
+                try:
+                    reply, interaction_id, ttft_ms, streamed_any = self._run_provider_loop(
+                        provider=self._cloud_provider,
+                        user_text=user_text,
+                        tools=self._registry.declarations(),
+                        system_instruction=self._cloud_instruction,
+                        model=model,
+                        thinking_level=thinking_level,
+                        started=started,
+                        confirm_fn=confirm_fn,
+                        on_tool_event=on_tool_event,
+                        on_text_delta=on_text_delta,
+                        tool_trace=tool_trace,
+                    )
+                except Exception as cloud_exc:
+                    if self._logger is not None:
+                        self._logger.log_error(
+                            user_text=user_text,
+                            error=str(cloud_exc),
+                            tool_calls=tool_trace,
+                            duration_ms=round((time.monotonic() - started) * 1000),
+                            route=route,
+                            model=model,
+                            thinking_level=thinking_level,
+                        )
+                    raise
+            else:
+                if self._logger is not None:
+                    self._logger.log_error(
+                        user_text=user_text,
+                        error=str(exc),
+                        tool_calls=tool_trace,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                        route=route,
+                        model=model,
+                        thinking_level=thinking_level,
+                    )
+                raise
+
+        duration_ms = round((time.monotonic() - started) * 1000)
+        self.last_turn_meta = TurnMeta(
+            route=route,
+            model=model,
+            thinking_level=thinking_level,
+            duration_ms=duration_ms,
+            ttft_ms=ttft_ms,
+            streamed=streamed_any,
+            fallback_note=fallback_note,
+        )
+        if self._logger is not None:
+            self._logger.log_turn(
+                user_text=user_text,
+                assistant_reply=reply,
+                tool_calls=tool_trace,
+                interaction_id=interaction_id,
+                duration_ms=duration_ms,
+                ttft_ms=ttft_ms,
+                route=route,
+                model=model,
+                thinking_level=thinking_level,
+            )
+        return reply

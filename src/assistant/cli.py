@@ -6,7 +6,7 @@ from typing import Any
 
 from assistant.config import load_settings
 from assistant.engine import AssistantEngine
-from assistant.llm import GeminiClient
+from assistant.llm import GeminiProvider, OllamaProvider
 from assistant.logger import ConversationLogger
 from assistant.tools import build_default_registry
 
@@ -36,21 +36,24 @@ def _print_help(assistant_name: str) -> None:
         "  /reset        Clear conversation memory\n"
         "  /exit         Quit\n"
         "\nExample prompts:\n"
-        '  - "Hi" / "Mute" / "Volume 40" / "Open notepad" (instant local fast path)\n'
-        '  - "I need to clear my C drive" (deep route: real disk & cache scan)\n'
-        '  - "Save a note: buy coffee tomorrow"\n'
-        '  - "What are my latest notes?"\n'
+        '  - "Hi" / "Mute" / "Volume 40" / "Open notepad" (instant local rules)\n'
+        '  - "Make it quieter" / "Save a note: buy milk" (local Ollama LLM — free!)\n'
+        '  - "I need to clear my C drive" (deep Gemini route: disk & cache scan)\n'
         '  - "Lock my computer" (asks confirmation)\n'
     )
 
 
 def main() -> int:
     settings = load_settings()
-    if not settings.gemini_api_key or settings.gemini_api_key == "your_api_key_here":
+    has_gemini_key = bool(
+        settings.gemini_api_key and settings.gemini_api_key != "your_api_key_here"
+    )
+
+    if settings.llm_provider == "gemini" and not has_gemini_key:
         print(
-            "Missing GEMINI_API_KEY.\n"
+            "Missing GEMINI_API_KEY (LLM_PROVIDER=gemini).\n"
             "1. Copy .env.example to .env\n"
-            "2. Set GEMINI_API_KEY to your Google AI Studio API key\n"
+            "2. Set GEMINI_API_KEY (or set LLM_PROVIDER=ollama to run 100% locally)\n"
             "3. Run `uv run assistant` again.",
             file=sys.stderr,
         )
@@ -58,33 +61,71 @@ def main() -> int:
 
     registry = build_default_registry(settings)
     logger = ConversationLogger(log_file=settings.log_file, model=settings.gemini_model)
-    llm = GeminiClient(
-        api_key=settings.gemini_api_key,
-        model=settings.fast_model,
-        thinking_level=settings.thinking_level,
-        stream_enabled=settings.stream_enabled,
+
+    cloud_provider = (
+        GeminiProvider(
+            api_key=settings.gemini_api_key,
+            model=settings.fast_model,
+            thinking_level=settings.thinking_level,
+            stream_enabled=settings.stream_enabled,
+        )
+        if has_gemini_key and settings.llm_provider in {"hybrid", "gemini"}
+        else None
     )
+    local_provider = (
+        OllamaProvider(
+            base_url=settings.ollama_base_url,
+            model=settings.ollama_model,
+            keep_alive=settings.ollama_keep_alive,
+            stream_enabled=settings.stream_enabled,
+        )
+        if settings.llm_provider in {"hybrid", "ollama"}
+        else None
+    )
+
+    ollama_ready = local_provider.is_available() if local_provider is not None else False
+    if settings.llm_provider == "ollama" and not ollama_ready:
+        print(
+            f"Warning: Ollama model '{settings.ollama_model}' not reachable at "
+            f"{settings.ollama_base_url}.\n"
+            f"Start Ollama and run: ollama pull {settings.ollama_model}",
+            file=sys.stderr,
+        )
+    elif settings.llm_provider == "hybrid" and not ollama_ready and cloud_provider is None:
+        print(
+            "No LLM backend ready: Ollama is offline/missing model and GEMINI_API_KEY is unset.\n"
+            f"Start Ollama (`ollama pull {settings.ollama_model}`) or set GEMINI_API_KEY in .env.",
+            file=sys.stderr,
+        )
+        return 1
+
     engine = AssistantEngine(
-        llm=llm,
         registry=registry,
+        cloud_provider=cloud_provider,
+        local_provider=local_provider,
+        provider_mode=settings.llm_provider,
         assistant_name=settings.assistant_name,
         max_tool_rounds=settings.max_tool_rounds,
         logger=logger,
         fast_model=settings.fast_model,
         deep_model=settings.gemini_model,
+        local_model=settings.ollama_model,
         fast_thinking=settings.thinking_level,
         deep_thinking=settings.deep_thinking_level,
         fast_path_enabled=settings.fast_path_enabled,
     )
 
+    local_status = f"{settings.ollama_model} ({'ready' if ollama_ready else 'offline'})"
+    cloud_status = (
+        f"{settings.fast_model}/{settings.gemini_model}" if cloud_provider else "disabled"
+    )
     print(
-        f"{settings.assistant_name} ready "
-        f"(fast: {settings.fast_model}/{settings.thinking_level or 'default'}, "
-        f"deep: {settings.gemini_model}/{settings.deep_thinking_level or 'default'}, "
-        f"local-fast-path: {'on' if settings.fast_path_enabled else 'off'}, "
-        f"stream: {'on' if settings.stream_enabled else 'off'}, "
-        f"{len(registry.list_tools())} tools).\n"
-        f"Logging to {settings.log_file}. Type /help or /exit."
+        f"{settings.assistant_name} ready [mode: {settings.llm_provider}]\n"
+        f"  local-llm: {local_status} | cloud: {cloud_status}\n"
+        f"  rules: {'on' if settings.fast_path_enabled else 'off'} | "
+        f"stream: {'on' if settings.stream_enabled else 'off'} | "
+        f"tools: {len(registry.list_tools())} | log: {settings.log_file}\n"
+        "Type /help or /exit."
     )
 
     while True:
@@ -177,13 +218,16 @@ def main() -> int:
             meta = engine.last_turn_meta
             if meta is not None:
                 parts = [meta.route]
-                if meta.route != "local":
+                if meta.route == "local_llm":
+                    parts.append(meta.model)
+                elif meta.route != "local":
                     think = meta.thinking_level or "default"
                     parts.append(f"{meta.model}/{think}")
                 if meta.streamed and meta.ttft_ms is not None:
                     parts.append(f"ttft {meta.ttft_ms}ms")
                 parts.append(f"total {meta.duration_ms}ms")
-                print(f"  [{' | '.join(parts)}]")
+                note = f" ({meta.fallback_note})" if meta.fallback_note else ""
+                print(f"  [{' | '.join(parts)}]{note}")
         except Exception as exc:
             if header_printed:
                 print()
