@@ -1,47 +1,65 @@
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, field
 from typing import Any
 
 from assistant.engine import AssistantEngine
+from assistant.llm import LLMResponse, ToolCall, ToolResult
 from assistant.registry import ToolRegistry, ToolSpec
 
 
-@dataclass
-class FakeStep:
-    type: str
-    id: str = ""
-    name: str = ""
-    arguments: dict[str, Any] = field(default_factory=dict)
-    text: str = ""
-
-
-@dataclass
-class FakeInteraction:
-    id: str
-    steps: list[FakeStep] = field(default_factory=list)
-    output_text: str | None = None
-
-
-class FakeLLM:
-    def __init__(self, responses: list[FakeInteraction]) -> None:
+class FakeProvider:
+    def __init__(self, responses: list[LLMResponse], available: bool = True) -> None:
         self._responses = list(responses)
+        self._available = available
         self.calls: list[dict[str, Any]] = []
+        self.reset_count = 0
 
-    def create_interaction(
+    def reset(self) -> None:
+        self.reset_count += 1
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def send_user(
         self,
-        input_payload: str | list[dict[str, Any]],
+        text: str,
+        *,
         tools: list[dict[str, Any]],
         system_instruction: str,
-        previous_interaction_id: str | None = None,
-    ) -> FakeInteraction:
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta=None,
+    ) -> LLMResponse:
         self.calls.append(
             {
-                "input": input_payload,
+                "kind": "user",
+                "text": text,
                 "tools": tools,
                 "system_instruction": system_instruction,
-                "previous_interaction_id": previous_interaction_id,
+                "model": model,
+                "thinking_level": thinking_level,
+            }
+        )
+        return self._responses.pop(0)
+
+    def send_tool_results(
+        self,
+        results: list[ToolResult],
+        *,
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta=None,
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "kind": "tool_results",
+                "results": results,
+                "tools": tools,
+                "system_instruction": system_instruction,
+                "model": model,
+                "thinking_level": thinking_level,
             }
         )
         return self._responses.pop(0)
@@ -69,95 +87,203 @@ def _registry() -> ToolRegistry:
             handler=lambda: {"ok": True, "reply": "pong"},
         )
     )
+    reg.register(
+        ToolSpec(
+            name="get_cleanup_candidates",
+            description="Heavy storage tool.",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: {"ok": True, "candidates": []},
+        )
+    )
     return reg
 
 
-def test_direct_text_response() -> None:
-    llm = FakeLLM([FakeInteraction(id="int_1", output_text="Hello!")])
-    engine = AssistantEngine(llm=llm, registry=_registry(), fast_path_enabled=False)
+def test_direct_text_response_and_reset() -> None:
+    cloud = FakeProvider([LLMResponse(text="Hello!", interaction_id="int_1")])
+    local = FakeProvider([], available=False)
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        local_provider=local,
+        provider_mode="gemini",
+        fast_path_enabled=False,
+    )
 
     reply = engine.handle_turn("tell me something cool")
     assert reply == "Hello!"
-    assert engine.last_interaction_id == "int_1"
-    assert len(llm.calls) == 1
-    assert llm.calls[0]["previous_interaction_id"] is None
+    assert engine.last_turn_meta is not None
+    assert engine.last_turn_meta.route == "fast"
+    assert len(cloud.calls) == 1
 
     engine.reset()
-    assert engine.last_interaction_id is None
+    assert cloud.reset_count == 1
+    assert local.reset_count == 1
 
 
-def test_single_tool_call_resends_tools_and_previous_id() -> None:
-    llm = FakeLLM(
+def test_single_tool_call_and_parallel_calls() -> None:
+    cloud = FakeProvider(
         [
-            FakeInteraction(
-                id="int_1",
-                steps=[FakeStep(type="function_call", id="fc_1", name="add", arguments={"a": 2, "b": 3})],
+            LLMResponse(
+                text="",
+                interaction_id="int_1",
+                tool_calls=[
+                    ToolCall(id="fc_1", name="add", arguments={"a": 2, "b": 3}),
+                    ToolCall(id="fc_2", name="ping", arguments={}),
+                ],
             ),
-            FakeInteraction(id="int_2", output_text="2 + 3 is 5."),
+            LLMResponse(text="Sum is 5 and pong!", interaction_id="int_2"),
         ]
     )
     events: list[tuple[str, dict, dict]] = []
-    engine = AssistantEngine(llm=llm, registry=_registry())
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        provider_mode="gemini",
+    )
 
     reply = engine.handle_turn(
-        "add 2 and 3",
+        "add 2 and 3 and ping",
         on_tool_event=lambda name, args, res: events.append((name, args, res)),
     )
-    assert reply == "2 + 3 is 5."
-    assert engine.last_interaction_id == "int_2"
-    assert events == [("add", {"a": 2, "b": 3}, {"ok": True, "sum": 5})]
-
-    followup = llm.calls[1]
-    assert followup["previous_interaction_id"] == "int_1"
-    assert len(followup["tools"]) == 2  # tools must be resent on follow-up
-    payload = followup["input"]
-    assert payload[0]["type"] == "function_result"
-    assert payload[0]["call_id"] == "fc_1"
-    assert json.loads(payload[0]["result"][0]["text"]) == {"ok": True, "sum": 5}
-
-
-def test_parallel_tool_calls_in_one_turn() -> None:
-    llm = FakeLLM(
-        [
-            FakeInteraction(
-                id="int_1",
-                steps=[
-                    FakeStep(type="function_call", id="fc_1", name="add", arguments={"a": 1, "b": 4}),
-                    FakeStep(type="function_call", id="fc_2", name="ping", arguments={}),
-                ],
-            ),
-            FakeInteraction(id="int_2", output_text="Sum is 5 and pong!"),
-        ]
-    )
-    engine = AssistantEngine(llm=llm, registry=_registry())
-    reply = engine.handle_turn("do both")
-
     assert reply == "Sum is 5 and pong!"
-    results = llm.calls[1]["input"]
-    assert len(results) == 2
-    assert results[0]["call_id"] == "fc_1"
-    assert results[1]["call_id"] == "fc_2"
+    assert events == [
+        ("add", {"a": 2, "b": 3}, {"ok": True, "sum": 5}),
+        ("ping", {}, {"ok": True, "reply": "pong"}),
+    ]
+    followup = cloud.calls[1]
+    assert followup["kind"] == "tool_results"
+    assert len(followup["results"]) == 2
+    assert followup["results"][0].result == {"ok": True, "sum": 5}
+    assert followup["results"][1].result == {"ok": True, "reply": "pong"}
 
 
 def test_max_tool_rounds_stops_loop() -> None:
-    llm = FakeLLM(
+    cloud = FakeProvider(
         [
-            FakeInteraction(
-                id="int_1",
-                steps=[FakeStep(type="function_call", id="fc_1", name="ping")],
-            ),
-            FakeInteraction(
-                id="int_2",
-                steps=[FakeStep(type="function_call", id="fc_2", name="ping")],
-            ),
-            FakeInteraction(
-                id="int_3",
-                steps=[FakeStep(type="function_call", id="fc_3", name="ping")],
-            ),
+            LLMResponse(tool_calls=[ToolCall(id="fc_1", name="ping")]),
+            LLMResponse(tool_calls=[ToolCall(id="fc_2", name="ping")]),
+            LLMResponse(tool_calls=[ToolCall(id="fc_3", name="ping")]),
         ]
     )
-    engine = AssistantEngine(llm=llm, registry=_registry(), max_tool_rounds=2)
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        provider_mode="gemini",
+        max_tool_rounds=2,
+    )
     reply = engine.handle_turn("loop forever")
-
     assert "max tool-call limit" in reply
-    assert len(llm.calls) == 3
+    assert len(cloud.calls) == 3
+
+
+def test_hybrid_routes_simple_to_local_with_compact_tools_and_deep_to_cloud() -> None:
+    local = FakeProvider([LLMResponse(text="Local answer")], available=True)
+    cloud = FakeProvider([LLMResponse(text="Deep cloud answer")], available=True)
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        local_provider=local,
+        provider_mode="hybrid",
+        local_tool_names=frozenset({"add", "ping"}),
+    )
+
+    reply_simple = engine.handle_turn("add two numbers for me")
+    assert reply_simple == "Local answer"
+    assert engine.last_turn_meta is not None
+    assert engine.last_turn_meta.route == "local_llm"
+    # Compact tool subset excludes heavy storage tool.
+    local_tool_names = {t["name"] for t in local.calls[0]["tools"]}
+    assert local_tool_names == {"add", "ping"}
+
+    reply_deep = engine.handle_turn("I need to clear my C drive")
+    assert reply_deep == "Deep cloud answer"
+    assert engine.last_turn_meta.route == "deep"
+    cloud_tool_names = {t["name"] for t in cloud.calls[0]["tools"]}
+    assert "get_cleanup_candidates" in cloud_tool_names
+
+
+def test_hybrid_falls_back_to_gemini_when_ollama_unavailable_or_errors() -> None:
+    local_down = FakeProvider([], available=False)
+    cloud = FakeProvider(
+        [
+            LLMResponse(text="Fallback 1"),
+            LLMResponse(text="Fallback 2"),
+        ]
+    )
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        local_provider=local_down,
+        provider_mode="hybrid",
+    )
+
+    assert engine.handle_turn("jot down a reminder") == "Fallback 1"
+    assert engine.last_turn_meta is not None
+    assert engine.last_turn_meta.route == "fast"
+    assert engine.last_turn_meta.fallback_note is not None
+
+    class ExplodingLocal(FakeProvider):
+        def send_user(self, *args, **kwargs):
+            raise ConnectionError("Ollama died")
+
+    engine2 = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        local_provider=ExplodingLocal([], available=True),
+        provider_mode="hybrid",
+    )
+    assert engine2.handle_turn("save a note") == "Fallback 2"
+    assert engine2.last_turn_meta is not None
+    assert engine2.last_turn_meta.fallback_note is not None
+    assert "ConnectionError" in engine2.last_turn_meta.fallback_note
+
+
+def test_cross_provider_memory_handoff() -> None:
+    reg = _registry()
+    local = FakeProvider(
+        [
+            LLMResponse(tool_calls=[ToolCall(id="lc_1", name="add", arguments={"a": 4, "b": 6})]),
+            LLMResponse(text="That equals 10."),
+        ],
+        available=True,
+    )
+    cloud = FakeProvider([LLMResponse(text="Earlier I called add(a=4, b=6) and got 10.")], available=True)
+
+    engine = AssistantEngine(
+        registry=reg,
+        cloud_provider=cloud,
+        local_provider=local,
+        provider_mode="hybrid",
+        local_tool_names=frozenset({"add", "ping"}),
+    )
+
+    assert engine.handle_turn("add 4 and 6") == "That equals 10."
+    assert engine.last_turn_meta is not None and engine.last_turn_meta.route == "local_llm"
+
+    # Next turn contains deep keyword ("why"), switching local_llm -> deep cloud.
+    reply = engine.handle_turn("why did you add those numbers?")
+    assert "add(a=4, b=6)" in reply
+    handed_off_prompt = cloud.calls[0]["text"]
+    assert "add(a=4, b=6)" in handed_off_prompt
+    assert "That equals 10." in handed_off_prompt
+
+
+def test_anti_stall_guard_nudges_model_to_call_tool() -> None:
+    local = FakeProvider(
+        [
+            LLMResponse(text="Let me check the system status for you."),
+            LLMResponse(tool_calls=[ToolCall(id="lc_1", name="ping", arguments={})]),
+            LLMResponse(text="All good — pong!"),
+        ],
+        available=True,
+    )
+    engine = AssistantEngine(
+        registry=_registry(),
+        local_provider=local,
+        provider_mode="ollama",
+        fast_path_enabled=False,
+    )
+    reply = engine.handle_turn("What is going on?")
+    assert reply == "All good — pong!"
+    assert len(local.calls) == 3
+    assert "actually call the right tool" in local.calls[1]["text"]

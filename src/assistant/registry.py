@@ -43,8 +43,12 @@ class ToolRegistry:
     def list_tools(self) -> list[ToolSpec]:
         return list(self._tools.values())
 
-    def declarations(self) -> list[dict[str, Any]]:
-        return [spec.to_declaration() for spec in self._tools.values()]
+    def declarations(self, names: set[str] | frozenset[str] | None = None) -> list[dict[str, Any]]:
+        return [
+            spec.to_declaration()
+            for spec in self._tools.values()
+            if names is None or spec.name in names
+        ]
 
     def execute(
         self,

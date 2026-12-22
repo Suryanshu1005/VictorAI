@@ -27,11 +27,13 @@ In Phase 1, you type natural-language commands in the terminal and the assistant
 - `/reset` — clear conversation memory
 - `/exit` — quit
 
-## Latency & Routing
-The assistant uses a 3-tier hybrid router plus streaming:
-1. **`local` fast path (`<20 ms`, 0 tokens):** greetings, volume/mute, open allowlisted app, PC status, and lock PC (still confirmation-gated).
-2. **`fast` LLM route (`FAST_MODEL=gemini-3.5-flash-lite`, `THINKING_LEVEL=minimal`):** everyday natural-language commands with streaming.
-3. **`deep` LLM route (`GEMINI_MODEL=gemini-3.6-flash`, `DEEP_THINKING_LEVEL=low`):** storage cleanup, disk analysis, and complex multi-step questions.
+## Providers, Latency & Routing
+VictorAI uses a provider-agnostic `LLMProvider` interface (`GeminiProvider` + local `OllamaProvider`) with a 3-tier hybrid router and streaming:
+1. **`local` rules (`<20 ms`, 0 tokens):** greetings, volume/mute, open allowlisted app, PC status, and lock PC (still confirmation-gated).
+2. **`local_llm` via Ollama (`OLLAMA_MODEL=qwen2.5:3b`, free/offline):** everyday OS paraphrases & simple commands using a compact 10-tool subset. Falls back automatically to Gemini if Ollama is offline.
+3. **`deep` via Gemini (`GEMINI_MODEL=gemini-3.6-flash`, `DEEP_THINKING_LEVEL=low`):** storage cleanup, disk analysis, and complex multi-step questions with all 16 tools.
+
+Set `LLM_PROVIDER` in `.env` to `hybrid` (default), `ollama` (100% local, no API key needed), or `gemini` (cloud only).
 
 All prompts, tool calls, tool results, replies, routes, `ttft_ms`, `duration_ms`, errors, and resets are logged to `data/conversations.jsonl` (configurable via `LOG_FILE` in `.env`).
 
@@ -43,7 +45,14 @@ All prompts, tool calls, tool results, replies, routes, `ttft_ms`, `duration_ms`
 - `preview_cleanup` (`safe`) — dry-run preview of space freed by clearing an allowlisted cache
 - `clean_cache` (`confirm`) — clears an allowlisted safe cache (skips locked files) after `y/N` confirmation
 - `move_to_recycle_bin` (`confirm`) — reversibly moves specific user-approved files/folders to the Recycle Bin
-- `open_app` (`safe`) — allowlisted apps (`notepad`, `calculator`, `explorer`, `chrome`, `edge`, `vscode`, `terminal`, `settings`, `task_manager`)
+- `list_top_processes` (`safe`) — ranks running processes by RAM or CPU (grouped by app name by default)
+- `get_process_details` (`safe`) — detailed info + direct subprocesses/children for any PID or app name
+- `terminate_process` (`confirm`) — stops a specific user-approved PID (blocks critical Windows processes and self)
+- `create_sticky_note` (`safe`) — creates a real note in the Windows Sticky Notes desktop app
+- `get_clipboard`, `set_clipboard` (`safe`) — reads/writes Windows clipboard text
+- `list_open_windows`, `control_window` (`safe`) — lists, focuses, minimizes, maximizes, restores, or gracefully closes open windows
+- `media_control` (`safe`) — sends global media keys (`play_pause`, `next`, `previous`, `stop`)
+- `open_app` (`safe`) — allowlisted apps (`notepad`, `calculator`, `explorer`, `chrome`, `edge`, `vscode`, `terminal`, `settings`, `sticky_notes`, `task_manager`)
 - `open_url` (`safe`) — opens `http://` or `https://` URLs in your default browser
 - `get_volume`, `set_volume`, `toggle_mute` (`safe`) — Windows master audio via `pycaw`
 - `take_note`, `list_notes` (`safe`) — timestamped notes saved to `data/notes.md`
@@ -54,3 +63,25 @@ All prompts, tool calls, tool results, replies, routes, `ttft_ms`, `duration_ms`
 ```powershell
 uv run pytest -v
 ```
+
+## Phase 2: Push-to-Talk Voice Mode
+Install the optional voice dependencies (keeps the base CLI install lightweight):
+```powershell
+uv sync --extra voice
+```
+List your microphones:
+```powershell
+uv run assistant-voice --list-mics
+```
+Start voice mode (**hands-free wake activation by default**, with **`Ctrl+Space`** as instant override / barge-in):
+```powershell
+uv run assistant-voice
+```
+- **Say `"Hey Victor"`** → chime → speak command, or **one-breath**: *"Hey Victor, open Chrome."*
+- **Follow-up window (`8s`):** reply naturally without repeating *"Hey Victor"*; say *"Thanks"* or *"Okay"* to return to passive listening.
+- **Push-to-talk only:** `uv run assistant-voice --ptt`
+- **Mic selection:** pass `--mic <index>` or set `VOICE_MIC_NAME=Intel` / `LIVEY` in `.env` (resists USB index shifts).
+- **Optional `openWakeWord` ONNX backend:** `uv sync --extra wake` and `uv run assistant-voice --wake-backend openwakeword` (defaults to pretrained `hey_jarvis` or custom `WAKE_MODEL_PATH=.onnx`).
+- **TTS:** defaults to **local `kokoro-onnx`** (`am_michael`, weighted blends supported e.g. `am_michael:0.7,bm_george:0.3`, 0 VRAM — auto-falls back to `edge-tts` streaming → offline Windows SAPI5).
+- Sensitive actions (`clean_cache`, `move_to_recycle_bin`, `lock_workstation`, `terminate_process`) ask for spoken `"yes"` / `"confirm"` and cancel safely on silence or unclear speech.
+- All voice turns use the same `AssistantEngine` and log straight to `data/conversations.jsonl`.

@@ -96,13 +96,17 @@ def get_notes_tools(notes_file: Path) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="take_note",
-            description="Save a short timestamped note to the user's local notes file.",
+            description=(
+                "Save a short timestamped note to the user's local notes file. "
+                "ONLY call this when the user explicitly gives the note text; "
+                "otherwise ask them what to write instead of inventing text."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "text": {
                         "type": "string",
-                        "description": "The note text to save.",
+                        "description": "Exact note text provided by the user. Never invent this.",
                     }
                 },
                 "required": ["text"],

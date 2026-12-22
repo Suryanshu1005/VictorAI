@@ -5,13 +5,14 @@ from pathlib import Path
 import pytest
 
 from assistant.engine import AssistantEngine
+from assistant.llm import LLMResponse, ToolCall
 from assistant.logger import ConversationLogger
 from assistant.registry import ToolRegistry, ToolSpec
-from test_engine import FakeInteraction, FakeLLM, FakeStep
+from test_engine import FakeProvider
 
 
-class FailingLLM:
-    def create_interaction(self, **kwargs):
+class FailingProvider(FakeProvider):
+    def send_user(self, *args, **kwargs):
         raise RuntimeError("API quota hit")
 
 
@@ -29,13 +30,19 @@ def test_logger_records_turn_reset_and_error(tmp_path: Path) -> None:
         )
     )
 
-    llm = FakeLLM(
+    provider = FakeProvider(
         [
-            FakeInteraction(id="int_1", steps=[FakeStep(type="function_call", id="fc_1", name="ping")]),
-            FakeInteraction(id="int_2", output_text="Pong!"),
+            LLMResponse(interaction_id="int_1", tool_calls=[ToolCall(id="fc_1", name="ping")]),
+            LLMResponse(interaction_id="int_2", text="Pong!"),
         ]
     )
-    engine = AssistantEngine(llm=llm, registry=reg, logger=logger)
+    engine = AssistantEngine(
+        registry=reg,
+        cloud_provider=provider,
+        provider_mode="gemini",
+        fast_model="gemini-3.5-flash-lite",
+        logger=logger,
+    )
 
     reply = engine.handle_turn("say ping")
     assert reply == "Pong!"
@@ -47,7 +54,8 @@ def test_logger_records_turn_reset_and_error(tmp_path: Path) -> None:
     assert turn["event"] == "turn"
     assert turn["user"] == "say ping"
     assert turn["assistant"] == "Pong!"
-    assert turn["model"] == "gemini-3.6-flash"
+    assert turn["model"] == "gemini-3.5-flash-lite"
+    assert turn["route"] == "fast"
     assert turn["interaction_id"] == "int_2"
     assert isinstance(turn["duration_ms"], int)
     assert turn["tool_calls"] == [
@@ -57,7 +65,12 @@ def test_logger_records_turn_reset_and_error(tmp_path: Path) -> None:
     assert reset["session_id"] == turn["session_id"]
 
     # Errors should also be captured before re-raising.
-    failing_engine = AssistantEngine(llm=FailingLLM(), registry=reg, logger=logger)
+    failing_engine = AssistantEngine(
+        registry=reg,
+        cloud_provider=FailingProvider([]),
+        provider_mode="gemini",
+        logger=logger,
+    )
     with pytest.raises(RuntimeError, match="API quota hit"):
         failing_engine.handle_turn("will fail")
 

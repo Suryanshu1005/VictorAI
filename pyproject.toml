@@ -1,7 +1,7 @@
 [project]
 name = "system-assistant"
-version = "0.1.0"
-description = "Phase 1 Windows AI system assistant (CLI + Gemini Interactions API tool calling)"
+version = "0.2.0"
+description = "VictorAI Windows AI system assistant (CLI + push-to-talk voice + Gemini/Ollama hybrid tool calling)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -12,8 +12,24 @@ dependencies = [
     "comtypes>=1.4; sys_platform == 'win32'",
 ]
 
+[project.optional-dependencies]
+voice = [
+    "sounddevice>=0.4.7",
+    "numpy>=1.26",
+    "faster-whisper>=1.0",
+    "onnxruntime>=1.18",
+    "edge-tts>=6.1",
+    "kokoro-onnx>=0.4.0",
+    "pynput>=1.7",
+    "pyttsx3>=2.90; sys_platform == 'win32'",
+]
+wake = [
+    "openwakeword>=0.6.0; sys_platform == 'win32'",
+]
+
 [project.scripts]
 assistant = "assistant.cli:main"
+assistant-voice = "assistant.voice.loop:main"
 
 [dependency-groups]
 dev = [
@@ -26,6 +42,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/assistant"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
