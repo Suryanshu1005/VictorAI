@@ -72,3 +72,27 @@ def test_vad_stops_at_max_record_ms() -> None:
         if vad.feed([0.0]):
             break
     assert steps == 4
+
+
+def test_collect_utterance_trims_leading_silence_with_preroll() -> None:
+    import numpy as np
+
+    from assistant.voice.audio_io import _collect_utterance
+
+    # 20 silent chunks, then 6 speech chunks, then 5 trailing silent chunks.
+    scorer = _ScriptedScorer([0.0] * 20 + [0.9] * 6 + [0.0] * 5)
+    vad = EndOfSpeechDetector(
+        scorer,
+        chunk_ms=32,
+        min_speech_ms=160,
+        silence_ms=160,
+        initial_timeout_ms=5000,
+        max_record_ms=5000,
+    )
+    chunks = iter([np.ones(4, dtype=np.float32) * i for i in range(40)])
+    out = _collect_utterance(lambda: next(chunks), vad, quiet=True, pre_roll_frames=2)
+    assert out is not None
+    arr = np.asarray(out)
+    # 2 pre-roll frames (indices 18, 19) + 6 speech (20..25) + 5 trailing (26..30) = 13 frames * 4 samples.
+    assert arr.size == 13 * 4
+    assert arr[0] == 18.0

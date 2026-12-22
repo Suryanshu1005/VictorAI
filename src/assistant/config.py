@@ -10,6 +10,8 @@ VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
 VALID_PROVIDERS = {"hybrid", "ollama", "gemini"}
 VALID_TTS_PROVIDERS = {"kokoro", "edge", "sapi5"}
 VALID_PERSONAS = {"jarvis", "friendly", "witty", "minimal"}
+VALID_ACTIVATION_MODES = {"wake", "ptt"}
+VALID_WAKE_BACKENDS = {"wake_phrase", "openwakeword"}
 
 
 def _clean_thinking_level(raw: str, default: str) -> str:
@@ -40,6 +42,11 @@ def _clean_persona(raw: str, default: str = "jarvis") -> str:
     if value in VALID_PERSONAS:
         return value
     return default
+
+
+def _clean_choice(raw: str, allowed: set[str], default: str) -> str:
+    value = raw.strip().lower()
+    return value if value in allowed else default
 
 
 def _parse_bool(raw: str, default: bool) -> bool:
@@ -93,6 +100,15 @@ class Settings:
     vad_silence_ms: int = 550
     voice_max_record_seconds: int = 12
     voice_mic_index: int | None = None
+    voice_mic_name: str = ""
+    # Phase 3A hands-free wake activation settings
+    voice_activation_mode: str = "wake"  # "wake" | "ptt"
+    wake_backend: str = "wake_phrase"  # "wake_phrase" | "openwakeword"
+    wake_phrases: tuple[str, ...] = ("hey victor", "ok victor", "hi victor")
+    wake_threshold: float = 0.5
+    wake_model_path: str = ""
+    wake_followup_seconds: int = 8
+    wake_cooldown_ms: int = 400
 
 
 def load_settings(env_path: Path | None = None) -> Settings:
@@ -146,6 +162,27 @@ def load_settings(env_path: Path | None = None) -> Settings:
         voice_mic_index = int(raw_mic) if raw_mic else None
     except ValueError:
         voice_mic_index = None
+    voice_mic_name = os.getenv("VOICE_MIC_NAME", "").strip()
+
+    voice_activation_mode = _clean_choice(
+        os.getenv("VOICE_ACTIVATION_MODE", "wake"), VALID_ACTIVATION_MODES, "wake"
+    )
+    wake_backend = _clean_choice(
+        os.getenv("WAKE_BACKEND", "wake_phrase"), VALID_WAKE_BACKENDS, "wake_phrase"
+    )
+    raw_phrases = os.getenv("WAKE_PHRASES", "").strip()
+    if raw_phrases:
+        wake_phrases = tuple(p.strip().lower() for p in raw_phrases.split(",") if p.strip())
+    else:
+        lower_name = name.lower()
+        wake_phrases = (f"hey {lower_name}", f"ok {lower_name}", f"hi {lower_name}")
+    try:
+        wake_threshold = max(0.1, min(0.95, float(os.getenv("WAKE_THRESHOLD", "0.5").strip())))
+    except ValueError:
+        wake_threshold = 0.5
+    wake_model_path = os.getenv("WAKE_MODEL_PATH", "").strip()
+    wake_followup_seconds = _parse_int(os.getenv("WAKE_FOLLOWUP_SECONDS", "8"), 8, minimum=0)
+    wake_cooldown_ms = _parse_int(os.getenv("WAKE_COOLDOWN_MS", "400"), 400, minimum=0)
 
     return Settings(
         gemini_api_key=api_key,
@@ -178,4 +215,12 @@ def load_settings(env_path: Path | None = None) -> Settings:
         vad_silence_ms=vad_silence_ms,
         voice_max_record_seconds=voice_max_record_seconds,
         voice_mic_index=voice_mic_index,
+        voice_mic_name=voice_mic_name,
+        voice_activation_mode=voice_activation_mode,
+        wake_backend=wake_backend,
+        wake_phrases=wake_phrases,
+        wake_threshold=wake_threshold,
+        wake_model_path=wake_model_path,
+        wake_followup_seconds=wake_followup_seconds,
+        wake_cooldown_ms=wake_cooldown_ms,
     )

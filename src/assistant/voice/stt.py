@@ -20,14 +20,20 @@ class FasterWhisperSTT:
         compute_type: str = "int8",
         *,
         assistant_name: str = "Victor",
+        wake_phrases: tuple[str, ...] = (),
         beam_size: int = 3,
     ) -> None:
         self._model_name = model_name
         self._device = device
         self._compute_type = compute_type
         self._beam_size = max(1, beam_size)
+        phrase_hint = (
+            ", ".join(p.title() for p in wake_phrases)
+            if wake_phrases
+            else f"Hey {assistant_name}, OK {assistant_name}"
+        )
         self._initial_prompt = (
-            f"Hey {assistant_name}. {assistant_name}, open Chrome, VS Code, Notepad, Settings, "
+            f"{phrase_hint}. {assistant_name}, open Chrome, VS Code, Notepad, Settings, "
             "Sticky Notes, Spotify, File Explorer, Calculator, Task Manager, GitHub. "
             "Check CPU, RAM, disk, battery, processes, subprocesses, C drive, Downloads, AppData, "
             "volume, mute, unmute, play, pause, next track, clipboard, minimize, maximize, "
@@ -48,7 +54,7 @@ class FasterWhisperSTT:
                 self._model_name,
                 device=self._device,
                 compute_type=self._compute_type,
-                cpu_threads=max(1, (os.cpu_count() or 4)),
+                cpu_threads=min(8, max(1, os.cpu_count() or 4)),
             )
         return self._model
 

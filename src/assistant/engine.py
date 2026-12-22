@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,6 +11,11 @@ from assistant.logger import ConversationLogger
 from assistant.registry import ConfirmFn, ToolRegistry
 from assistant.router import is_deep_query, try_local_fast_path
 from assistant.tools import LOCAL_LLM_TOOLS
+
+_STALL_PROMISE_RE = re.compile(
+    r"\b(let me (?:check|search|open|play)|i'?ll (?:help you )?(?:check|search|open|play)|checking (?:the |your |it )?now|checking that|just a moment|one moment|hold on while i)\b",
+    re.IGNORECASE,
+)
 
 ToolEventFn = Callable[[str, dict[str, Any], dict[str, Any]], None]
 
@@ -66,15 +72,17 @@ def default_system_instruction(assistant_name: str, persona: str = "jarvis") -> 
         "4. BE HONEST ABOUT PARTIAL DATA: If a scan reports `truncated: true` or permission errors, "
         "mention that sizes are lower bounds.\n"
         "5. SAFE & HONEST ACTIONS ONLY: Never pretend you executed an action without calling a tool. "
+        "NEVER say 'Let me check', 'Checking now', or 'Just a moment' without actually calling the tool "
+        "in this same turn. "
         "NEVER invent or guess missing required arguments (e.g. if the user says 'create a note' without "
         "saying what to write, ASK them in 1 short sentence instead of calling the tool with made-up text!). "
         "If you do not have a tool for an app or action, say so honestly in 1 short sentence—never "
         "claim you did it and never make up what the app does. Before clearing a cache or moving files "
         "to Recycle Bin, state the exact target and GB saved and let the confirmation gate ask the user. "
         "If a tool fails or is cancelled, say so clearly.\n"
-        "6. BREVITY FIRST (save tokens & speech time): For simple actions, confirmations, and small talk, "
-        "reply in **1 short sentence** (ideally under 12 words). NEVER list your capabilities and NEVER "
-        "add filler sign-offs like 'Let me know if you need help with anything else'. Give detailed, "
+        "6. BREVITY & VOICE (save tokens & speech time): Never use emojis. For simple actions, confirmations, "
+        "and small talk, reply in **1 short sentence** (ideally under 12 words). NEVER list your capabilities "
+        "and NEVER add filler sign-offs like 'Let me know if you need help with anything else'. Give detailed, "
         "multi-sentence replies ONLY for analysis (e.g. disk cleanup rankings) or when asked to explain."
     )
 
@@ -84,8 +92,12 @@ def local_system_instruction(assistant_name: str, persona: str = "jarvis") -> st
     tone = _PERSONA_SNIPPETS.get(persona, _PERSONA_SNIPPETS["jarvis"])
     return (
         f"You are {assistant_name}, a personal Windows system assistant. {tone} "
-        "For OS actions (open apps/URLs, volume/mute, media, PC status, notes, Sticky Notes, "
-        "clipboard, windows, list folders, lock PC), call the matching tool instead of pretending. "
+        "For OS actions (open apps/URLs, search web, play YouTube, volume/mute, media, PC status, notes, Sticky Notes, "
+        "clipboard, windows, list folders, lock PC), call the matching tool RIGHT NOW instead of pretending. "
+        "For websites, web searches, or YouTube, call `open_url`, `search_web`, or `play_youtube` directly—"
+        "NEVER call `open_app('chrome')` just to browse or search! "
+        "NEVER say 'Let me check', 'Checking now', or 'Just a moment' without calling the tool! "
+        "NEVER use emojis. "
         "NEVER invent missing required info—if the user asks to create a note or open a URL without "
         "giving the text/URL, ASK them what it should be instead of making something up. "
         "If you don't have a tool for what the user asked, say so honestly in 1 sentence—never "
@@ -320,9 +332,25 @@ class AssistantEngine:
             first_ttft_ms = response.ttft_ms
 
         rounds = 0
+        nudged = False
         while rounds < self._max_tool_rounds:
             if not response.tool_calls:
                 reply = response.text or "(No response text returned.)"
+                # Catch small-model stalls ("Let me check...", "Now I'll search...") and nudge once.
+                if not nudged and _STALL_PROMISE_RE.search(reply):
+                    nudged = True
+                    rounds += 1
+                    response = provider.send_user(
+                        "Do not say you are going to check, search, open, or play—actually call the right tool right now and report the real result.",
+                        tools=tools,
+                        system_instruction=system_instruction,
+                        model=model,
+                        thinking_level=thinking_level,
+                        on_text_delta=delta_cb,
+                    )
+                    if first_ttft_ms is None:
+                        first_ttft_ms = response.ttft_ms
+                    continue
                 return reply, response.interaction_id, first_ttft_ms, streamed_any
 
             rounds += 1

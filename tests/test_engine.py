@@ -266,3 +266,24 @@ def test_cross_provider_memory_handoff() -> None:
     handed_off_prompt = cloud.calls[0]["text"]
     assert "add(a=4, b=6)" in handed_off_prompt
     assert "That equals 10." in handed_off_prompt
+
+
+def test_anti_stall_guard_nudges_model_to_call_tool() -> None:
+    local = FakeProvider(
+        [
+            LLMResponse(text="Let me check the system status for you."),
+            LLMResponse(tool_calls=[ToolCall(id="lc_1", name="ping", arguments={})]),
+            LLMResponse(text="All good — pong!"),
+        ],
+        available=True,
+    )
+    engine = AssistantEngine(
+        registry=_registry(),
+        local_provider=local,
+        provider_mode="ollama",
+        fast_path_enabled=False,
+    )
+    reply = engine.handle_turn("What is going on?")
+    assert reply == "All good — pong!"
+    assert len(local.calls) == 3
+    assert "actually call the right tool" in local.calls[1]["text"]

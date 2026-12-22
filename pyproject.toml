@@ -23,6 +23,9 @@ voice = [
     "pynput>=1.7",
     "pyttsx3>=2.90; sys_platform == 'win32'",
 ]
+wake = [
+    "openwakeword>=0.6.0; sys_platform == 'win32'",
+]
 
 [project.scripts]
 assistant = "assistant.cli:main"
@@ -39,6 +42,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/assistant"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

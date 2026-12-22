@@ -73,12 +73,15 @@ List your microphones:
 ```powershell
 uv run assistant-voice --list-mics
 ```
-Start voice mode (default hotkey: **`Ctrl+Space`**, also accepts `Enter` in the console):
+Start voice mode (**hands-free wake activation by default**, with **`Ctrl+Space`** as instant override / barge-in):
 ```powershell
 uv run assistant-voice
 ```
-- Press `Ctrl+Space` to start listening (auto-stops when you pause via VAD; pass `--mic <index>` or set `VOICE_MIC_INDEX` if needed).
-- Press `Ctrl+Space` while VictorAI is speaking to interrupt (barge-in).
-- **TTS:** defaults to **local `kokoro-onnx`** (`am_michael`, 0 VRAM, fast CPU ONNX — auto-falls back to `edge-tts` streaming → offline Windows SAPI5). Set `TTS_PROVIDER=kokoro | edge | sapi5` in `.env`.
-- Sensitive actions (`clean_cache`, `move_to_recycle_bin`, `lock_workstation`) ask for spoken `"yes"` / `"confirm"` and cancel safely on silence or unclear speech.
+- **Say `"Hey Victor"`** → chime → speak command, or **one-breath**: *"Hey Victor, open Chrome."*
+- **Follow-up window (`8s`):** reply naturally without repeating *"Hey Victor"*; say *"Thanks"* or *"Okay"* to return to passive listening.
+- **Push-to-talk only:** `uv run assistant-voice --ptt`
+- **Mic selection:** pass `--mic <index>` or set `VOICE_MIC_NAME=Intel` / `LIVEY` in `.env` (resists USB index shifts).
+- **Optional `openWakeWord` ONNX backend:** `uv sync --extra wake` and `uv run assistant-voice --wake-backend openwakeword` (defaults to pretrained `hey_jarvis` or custom `WAKE_MODEL_PATH=.onnx`).
+- **TTS:** defaults to **local `kokoro-onnx`** (`am_michael`, weighted blends supported e.g. `am_michael:0.7,bm_george:0.3`, 0 VRAM — auto-falls back to `edge-tts` streaming → offline Windows SAPI5).
+- Sensitive actions (`clean_cache`, `move_to_recycle_bin`, `lock_workstation`, `terminate_process`) ask for spoken `"yes"` / `"confirm"` and cancel safely on silence or unclear speech.
 - All voice turns use the same `AssistantEngine` and log straight to `data/conversations.jsonl`.

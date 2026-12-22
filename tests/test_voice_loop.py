@@ -116,3 +116,114 @@ def test_voice_loop_confirmation_approves_and_denies() -> None:
     reply_ok = loop_ok.run_once()
     assert reply_ok == "Locked!"
     assert cloud_ok.calls[1]["results"][0].result == {"ok": True, "action": "locked"}
+
+
+def test_wake_ignores_background_and_supports_one_breath_and_followup() -> None:
+    tts = _FakeTTS()
+    cloud = FakeProvider(
+        [
+            LLMResponse(text="Opened Chrome."),
+            LLMResponse(text="Volume is 50%."),
+        ]
+    )
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        provider_mode="gemini",
+        fast_path_enabled=True,
+    )
+    loop = VoiceLoop(
+        engine=engine,
+        stt=_FakeSTT(
+            [
+                "Just chatting in the room",
+                "Hey Victor, open Chrome please",
+                "What's my volume right now?",
+                "Thanks Victor!",
+            ]
+        ),
+        tts=tts,
+        record_fn=lambda max_s: [0.1],
+        followup_seconds=8,
+    )
+
+    # Background speech without wake word -> ignored, zero LLM calls.
+    matched, reply = loop.process_wake_utterance([0.1])
+    assert matched is False
+    assert reply is None
+    assert len(cloud.calls) == 0
+
+    # One-breath wake command -> executes immediately and opens follow-up window.
+    matched2, reply2 = loop.process_wake_utterance([0.1])
+    assert matched2 is True
+    assert reply2 == "Opened Chrome."
+    assert loop.in_followup is True
+
+    # Follow-up without repeating wake word -> runs directly.
+    reply3 = loop.process_followup_utterance([0.1])
+    assert reply3 == "Volume is 50%."
+    assert loop.in_followup is True
+
+    # Closing phrase ("Thanks Victor!") ends follow-up cleanly.
+    reply4 = loop.process_followup_utterance([0.1])
+    assert reply4 in {"Anytime!", "You got it!", "Happy to help!"}
+    assert loop.in_followup is False
+
+
+def test_wake_only_triggers_chime_and_second_record() -> None:
+    tts = _FakeTTS()
+    chimes: list[str] = []
+    record_calls = 0
+
+    def _record(_max_s: int):
+        nonlocal record_calls
+        record_calls += 1
+        return [0.2]
+
+    cloud = FakeProvider([LLMResponse(text="Done.")])
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        provider_mode="gemini",
+        fast_path_enabled=False,
+    )
+    loop = VoiceLoop(
+        engine=engine,
+        stt=_FakeSTT(["Hey Victor", "Tell me a fact"]),
+        tts=tts,
+        record_fn=_record,
+        chime_fn=chimes.append,
+    )
+
+    matched, reply = loop.process_wake_utterance([0.1])
+    assert matched is True
+    assert reply == "Done."
+    assert record_calls == 1
+    assert "listen" in chimes
+
+
+def test_trigger_manual_interrupts_speaking_and_thinking(monkeypatch) -> None:
+    stopped = {"count": 0}
+    monkeypatch.setattr(
+        "assistant.voice.loop.stop_audio_playback",
+        lambda: stopped.__setitem__("count", stopped["count"] + 1),
+    )
+
+    loop = VoiceLoop(
+        engine=AssistantEngine(registry=_registry(), cloud_provider=FakeProvider([]), provider_mode="gemini"),
+        stt=_FakeSTT([]),
+        tts=_FakeTTS(),
+        record_fn=lambda _max_s: None,
+    )
+
+    loop._state = "SPEAKING"
+    loop.trigger_manual()
+    assert loop._stop_speech.is_set() is True
+    assert stopped["count"] == 1
+
+    loop._stop_speech.clear()
+    loop._state = "THINKING"
+    loop.trigger_manual()
+    assert loop._stop_speech.is_set() is True
+    assert stopped["count"] == 2
+

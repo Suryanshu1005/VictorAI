@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import webbrowser
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 import psutil
 
@@ -147,9 +149,21 @@ def open_app(app_name: str) -> dict[str, Any]:
     return {"ok": True, "launched": key, "executable": executable}
 
 
+_DOMAIN_RE = re.compile(
+    r"^(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:/\S*)?$",
+    re.IGNORECASE,
+)
+_YT_VIDEO_RENDERER_RE = re.compile(
+    r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"'
+)
+_YT_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
+
+
 def open_url(url: str) -> dict[str, Any]:
     """Open an http or https URL in the default web browser."""
     cleaned = url.strip()
+    if cleaned and "://" not in cleaned and _DOMAIN_RE.match(cleaned):
+        cleaned = f"https://{cleaned}"
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return {
@@ -159,6 +173,86 @@ def open_url(url: str) -> dict[str, Any]:
 
     opened = webbrowser.open(cleaned)
     return {"ok": bool(opened), "url": cleaned}
+
+
+def search_web(query: str, site: str = "google") -> dict[str, Any]:
+    """Open a website directly (for domains) or run a web/YouTube search in the browser."""
+    cleaned = query.strip()
+    if not cleaned:
+        return {"ok": False, "error": "Search query cannot be empty."}
+
+    site_key = site.strip().lower()
+    if site_key == "youtube":
+        url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+        opened = webbrowser.open(url)
+        return {"ok": bool(opened), "url": url, "query": cleaned, "site": "youtube"}
+
+    # If the user asks to search for a bare domain like "github.com", open it directly.
+    if " " not in cleaned and _DOMAIN_RE.match(cleaned):
+        target = cleaned if cleaned.lower().startswith(("http://", "https://")) else f"https://{cleaned}"
+        opened = webbrowser.open(target)
+        return {"ok": bool(opened), "url": target, "direct_domain": True}
+
+    url = f"https://www.google.com/search?q={quote_plus(cleaned)}"
+    opened = webbrowser.open(url)
+    return {"ok": bool(opened), "url": url, "query": cleaned, "site": "google"}
+
+
+def _find_first_youtube_video_id(query: str, timeout: float = 6.0) -> str | None:
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    req = urllib.request.Request(
+        search_url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+    match = _YT_VIDEO_RENDERER_RE.search(html) or _YT_VIDEO_ID_RE.search(html)
+    return match.group(1) if match else None
+
+
+def play_youtube(query: str) -> dict[str, Any]:
+    """Find the top YouTube result for `query` and open/play it directly in the browser."""
+    cleaned = query.strip()
+    if not cleaned:
+        return {"ok": False, "error": "Please say what video or song to play on YouTube."}
+
+    # Already a YouTube URL.
+    if cleaned.lower().startswith(("http://", "https://")) and "youtu" in cleaned.lower():
+        opened = webbrowser.open(cleaned)
+        return {"ok": bool(opened), "url": cleaned, "mode": "direct_url"}
+
+    try:
+        video_id = _find_first_youtube_video_id(cleaned)
+    except Exception as exc:
+        fallback_url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+        opened = webbrowser.open(fallback_url)
+        return {
+            "ok": bool(opened),
+            "url": fallback_url,
+            "query": cleaned,
+            "mode": "search_results_fallback",
+            "note": f"Could not auto-select top video ({type(exc).__name__}); opened search results instead.",
+        }
+
+    if video_id:
+        watch_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1"
+        opened = webbrowser.open(watch_url)
+        return {"ok": bool(opened), "url": watch_url, "video_id": video_id, "query": cleaned, "mode": "video"}
+
+    fallback_url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+    opened = webbrowser.open(fallback_url)
+    return {
+        "ok": bool(opened),
+        "url": fallback_url,
+        "query": cleaned,
+        "mode": "search_results_fallback",
+    }
 
 
 def lock_workstation() -> dict[str, Any]:
@@ -200,18 +294,65 @@ def get_system_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="open_url",
-            description="Open a web URL (http:// or https:// only) in the default browser.",
+            description=(
+                "Open a website URL (e.g. https://github.com or github.com) directly in the browser. "
+                "Do NOT call open_app('chrome') first."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "Full URL starting with https:// or http://.",
+                        "description": "URL or domain to open (e.g. https://github.com).",
                     }
                 },
                 "required": ["url"],
             },
             handler=open_url,
+            risk_level="safe",
+        ),
+        ToolSpec(
+            name="search_web",
+            description=(
+                "Search Google or YouTube (or open a domain like github.com) directly in the browser. "
+                "Call this instead of open_app('chrome') whenever the user says 'open Chrome and search for ...' "
+                "or 'search ...'. Set site='youtube' for YouTube searches (use play_youtube to actually play a video)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query or domain (e.g. 'github.com', 'python tutorial').",
+                    },
+                    "site": {
+                        "type": "string",
+                        "enum": ["google", "youtube"],
+                        "description": "Where to search ('google' by default, or 'youtube').",
+                    },
+                },
+                "required": ["query"],
+            },
+            handler=search_web,
+            risk_level="safe",
+        ),
+        ToolSpec(
+            name="play_youtube",
+            description=(
+                "Find the top matching YouTube video and play it immediately in the browser. "
+                "Use whenever the user asks to play a song, video, or search & play something on YouTube."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Song or video name to play on YouTube.",
+                    }
+                },
+                "required": ["query"],
+            },
+            handler=play_youtube,
             risk_level="safe",
         ),
         ToolSpec(

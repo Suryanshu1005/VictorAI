@@ -15,6 +15,8 @@ LOCAL_LLM_TOOLS: frozenset[str] = frozenset(
         "get_system_status",
         "open_app",
         "open_url",
+        "search_web",
+        "play_youtube",
         "lock_workstation",
         "get_volume",
         "set_volume",

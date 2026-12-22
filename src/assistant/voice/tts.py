@@ -180,8 +180,9 @@ class KokoroTTSProvider:
         )
 
     def speak(self, text: str, stop_event: threading.Event | None = None) -> None:
-        # Local Kokoro runs at ~0.36x RTF, so short chunks start fast with zero dead gaps.
-        sentences = _split_sentences(text, max_single_chars=80, min_chunk_chars=30)
+        # Keep normal 1-2 sentence replies in one seamless call (prevents mid-sentence stalls
+        # when a short chunk finishes playing before a longer next chunk finishes synthesizing).
+        sentences = _split_sentences(text, max_single_chars=260, min_chunk_chars=120)
         if not sentences or (stop_event is not None and stop_event.is_set()):
             return
 

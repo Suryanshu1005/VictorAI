@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from assistant.tools.notes import list_directory, make_list_notes, make_take_note
-from assistant.tools.system import get_system_status, open_app, open_url
+from assistant.tools.system import get_system_status, open_app, open_url, play_youtube, search_web
 
 
 def test_open_app_rejects_non_allowlisted() -> None:
@@ -65,3 +65,43 @@ def test_get_system_status_shape() -> None:
     assert {"percent", "used_gb", "total_gb"}.issubset(status["memory"].keys())
     assert {"drive", "free_gb", "total_gb", "percent_used"}.issubset(status["disk"].keys())
     assert "battery" in status
+
+
+def test_search_web_and_play_youtube(monkeypatch) -> None:
+    from assistant.tools import system as sys_mod
+
+    opened: list[str] = []
+    monkeypatch.setattr(sys_mod.webbrowser, "open", lambda url: (opened.append(url), True)[1])
+
+    assert search_web("   ")["ok"] is False
+
+    res_domain = search_web("GitHub.com")
+    assert res_domain["ok"] is True
+    assert res_domain["url"] == "https://GitHub.com"
+    assert res_domain["direct_domain"] is True
+
+    res_google = search_web("python asyncio tutorial")
+    assert res_google["ok"] is True
+    assert res_google["url"] == "https://www.google.com/search?q=python+asyncio+tutorial"
+
+    res_yt_search = search_web("interstellar theme", site="youtube")
+    assert res_yt_search["ok"] is True
+    assert res_yt_search["url"] == "https://www.youtube.com/results?search_query=interstellar+theme"
+
+    # Mock YouTube video ID lookup -> plays direct watch URL with autoplay=1.
+    monkeypatch.setattr(sys_mod, "_find_first_youtube_video_id", lambda q, timeout=6.0: "dQw4w9WgXcQ")
+    res_play = play_youtube("never gonna give you up")
+    assert res_play["ok"] is True
+    assert res_play["mode"] == "video"
+    assert res_play["url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"
+
+    # Fallback to search results if lookup fails.
+    def _boom(q: str, timeout: float = 6.0) -> str | None:
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(sys_mod, "_find_first_youtube_video_id", _boom)
+    res_fb = play_youtube("lofi beats")
+    assert res_fb["ok"] is True
+    assert res_fb["mode"] == "search_results_fallback"
+    assert "youtube.com/results?search_query=lofi+beats" in res_fb["url"]
+    assert len(opened) == 5

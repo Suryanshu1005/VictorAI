@@ -20,6 +20,15 @@ def test_prepare_for_speech_strips_markdown_and_urls() -> None:
     assert "code block omitted" in spoken
 
 
+def test_prepare_for_speech_strips_emojis() -> None:
+    spoken = prepare_for_speech("Let me check! 🚀 All done 🔄✅👍")
+    assert "🚀" not in spoken
+    assert "🔄" not in spoken
+    assert "✅" not in spoken
+    assert "👍" not in spoken
+    assert "All done" in spoken
+
+
 def test_prepare_for_speech_truncates_long_text() -> None:
     text = "Sentence one is short. " * 60
     spoken = prepare_for_speech(text, max_chars=200)

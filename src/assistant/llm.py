@@ -458,7 +458,7 @@ class OllamaProvider:
             "messages": [{"role": "system", "content": system_instruction}, *self._messages],
             "stream": use_stream,
             "keep_alive": self._keep_alive,
-            "options": {"temperature": 0.45, "num_ctx": 2048},
+            "options": {"temperature": 0.3, "num_ctx": 2048},
         }
         if tools:
             payload["tools"] = self._to_ollama_tools(tools)
