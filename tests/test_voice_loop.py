@@ -227,3 +227,65 @@ def test_trigger_manual_interrupts_speaking_and_thinking(monkeypatch) -> None:
     assert loop._stop_speech.is_set() is True
     assert stopped["count"] == 2
 
+
+def test_voice_loop_direct_audio_and_stt_fallback() -> None:
+    import numpy as np
+
+    class AudioCloud(FakeProvider):
+        def __init__(self, responses: list[LLMResponse], fail_once: bool = False) -> None:
+            super().__init__(responses)
+            self.fail_once = fail_once
+            self.audio_calls = 0
+
+        def send_audio(self, audio_bytes: bytes, **kwargs) -> LLMResponse:
+            self.audio_calls += 1
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("network blip")
+            return self._responses.pop(0)
+
+    tts = _FakeTTS()
+    cloud = AudioCloud(
+        [
+            LLMResponse(text="Opened GitHub."),
+            LLMResponse(text="Fallback reply."),
+        ],
+        fail_once=False,
+    )
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        provider_mode="hybrid",
+        fast_path_enabled=False,
+    )
+    class _CountingSTT:
+        def __init__(self, items: list[str]) -> None:
+            self._items = list(items)
+            self.calls = 0
+
+        def transcribe(self, audio: object, sample_rate: int = 16000) -> str:
+            self.calls += 1
+            return self._items.pop(0) if self._items else ""
+
+    stt = _CountingSTT(["fallback command"])
+    loop = VoiceLoop(
+        engine=engine,
+        stt=stt,
+        tts=tts,
+        record_fn=lambda _max_s: np.zeros(8000, dtype=np.float32),
+        direct_audio=True,
+    )
+
+    # First run uses direct audio — STT is completely skipped!
+    reply = loop.run_once()
+    assert reply == "Opened GitHub."
+    assert cloud.audio_calls == 1
+    assert stt.calls == 0
+
+    # If direct audio fails, gracefully falls back to local STT.
+    cloud.fail_once = True
+    reply2 = loop.run_once()
+    assert reply2 == "Fallback reply."
+    assert cloud.audio_calls == 2
+    assert stt.calls == 1
+

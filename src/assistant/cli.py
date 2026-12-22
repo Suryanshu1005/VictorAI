@@ -44,8 +44,15 @@ def _print_help(assistant_name: str) -> None:
     )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
     settings = load_settings()
+
+    if args and args[0].lower() == "doctor":
+        from assistant.doctor import print_doctor_report, run_doctor
+
+        return print_doctor_report(run_doctor(settings))
+
     has_gemini_key = bool(
         settings.gemini_api_key and settings.gemini_api_key != "your_api_key_here"
     )
@@ -60,7 +67,6 @@ def main() -> int:
         )
         return 1
 
-    registry = build_default_registry(settings)
     logger = ConversationLogger(log_file=settings.log_file, model=settings.gemini_model)
 
     cloud_provider = (
@@ -73,6 +79,16 @@ def main() -> int:
         if has_gemini_key and settings.llm_provider in {"hybrid", "gemini"}
         else None
     )
+    registry = build_default_registry(
+        settings,
+        vision_fn=(cloud_provider.describe_image if cloud_provider is not None else None),
+    )
+    mcp_manager = None
+    if settings.mcp_enabled:
+        from assistant.mcp_client import MCPManager
+
+        mcp_manager = MCPManager(settings.mcp_config_path)
+        mcp_manager.connect_all(registry)
     ollama_manager: OllamaServerManager | None = None
     if settings.llm_provider in {"hybrid", "ollama"}:
         ollama_manager = OllamaServerManager(
@@ -141,113 +157,116 @@ def main() -> int:
         "Type /help or /exit."
     )
 
-    while True:
-        try:
-            user_text = input("\nYou > ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nGoodbye!")
-            return 0
+    try:
+        while True:
+            try:
+                user_text = input("\nYou > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nGoodbye!")
+                return 0
 
-        if not user_text:
-            continue
-
-        lowered = user_text.lower()
-        if lowered in {"/exit", "/quit"}:
-            print("Goodbye!")
-            return 0
-        if lowered == "/help":
-            _print_help(settings.assistant_name)
-            continue
-        if lowered == "/tools":
-            print("\nRegistered tools:")
-            for spec in registry.list_tools():
-                print(f"  - {spec.name} [{spec.risk_level}]: {spec.description}")
-            continue
-        if lowered == "/history" or lowered.startswith("/history "):
-            parts = lowered.split(maxsplit=1)
-            limit = 5
-            if len(parts) == 2:
-                try:
-                    limit = max(1, int(parts[1]))
-                except ValueError:
-                    print("  [info] Usage: /history [number]")
-                    continue
-            entries = logger.recent(limit=limit)
-            if not entries:
-                print(f"  [info] No log entries yet in {settings.log_file}.")
+            if not user_text:
                 continue
-            print(f"\nLast {len(entries)} logged entries ({settings.log_file}):")
-            for item in entries:
-                ts = item.get("timestamp", "?")
-                event = item.get("event", "turn")
-                route = item.get("route")
-                dur = item.get("duration_ms")
-                ttft = item.get("ttft_ms")
-                meta_bits = []
-                if route:
-                    meta_bits.append(route)
-                if ttft is not None:
-                    meta_bits.append(f"ttft {ttft}ms")
-                if dur is not None:
-                    meta_bits.append(f"{dur}ms")
-                meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
-                if event == "reset":
-                    print(f"  [{ts}] --- session reset ---")
-                elif event == "error":
-                    print(f"  [{ts}] You: {item.get('user', '')}{meta_str}")
-                    print(f"           ERROR: {item.get('error', '')}")
+
+            lowered = user_text.lower()
+            if lowered in {"/exit", "/quit"}:
+                print("Goodbye!")
+                return 0
+            if lowered == "/help":
+                _print_help(settings.assistant_name)
+                continue
+            if lowered == "/tools":
+                print("\nRegistered tools:")
+                for spec in registry.list_tools():
+                    print(f"  - {spec.name} [{spec.risk_level}]: {spec.description}")
+                continue
+            if lowered == "/history" or lowered.startswith("/history "):
+                parts = lowered.split(maxsplit=1)
+                limit = 5
+                if len(parts) == 2:
+                    try:
+                        limit = max(1, int(parts[1]))
+                    except ValueError:
+                        print("  [info] Usage: /history [number]")
+                        continue
+                entries = logger.recent(limit=limit)
+                if not entries:
+                    print(f"  [info] No log entries yet in {settings.log_file}.")
+                    continue
+                print(f"\nLast {len(entries)} logged entries ({settings.log_file}):")
+                for item in entries:
+                    ts = item.get("timestamp", "?")
+                    event = item.get("event", "turn")
+                    route = item.get("route")
+                    dur = item.get("duration_ms")
+                    ttft = item.get("ttft_ms")
+                    meta_bits = []
+                    if route:
+                        meta_bits.append(route)
+                    if ttft is not None:
+                        meta_bits.append(f"ttft {ttft}ms")
+                    if dur is not None:
+                        meta_bits.append(f"{dur}ms")
+                    meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                    if event == "reset":
+                        print(f"  [{ts}] --- session reset ---")
+                    elif event == "error":
+                        print(f"  [{ts}] You: {item.get('user', '')}{meta_str}")
+                        print(f"           ERROR: {item.get('error', '')}")
+                    else:
+                        tools_used = ", ".join(tc.get("name", "") for tc in item.get("tool_calls", []))
+                        suffix = f" [tools: {tools_used}]" if tools_used else ""
+                        print(f"  [{ts}] You: {item.get('user', '')}{suffix}{meta_str}")
+                        print(f"           {settings.assistant_name}: {item.get('assistant', '')}")
+                continue
+            if lowered == "/reset":
+                engine.reset()
+                print("  [info] Conversation memory cleared.")
+                continue
+
+            header_printed = False
+
+            def _on_text_delta(chunk: str) -> None:
+                nonlocal header_printed
+                if not header_printed:
+                    print(f"{settings.assistant_name} > ", end="", flush=True)
+                    header_printed = True
+                print(chunk, end="", flush=True)
+
+            try:
+                reply = engine.handle_turn(
+                    user_text,
+                    confirm_fn=_confirm_prompt,
+                    on_tool_event=_print_tool_event,
+                    on_text_delta=_on_text_delta if settings.stream_enabled else None,
+                )
+                if header_printed:
+                    print()
                 else:
-                    tools_used = ", ".join(tc.get("name", "") for tc in item.get("tool_calls", []))
-                    suffix = f" [tools: {tools_used}]" if tools_used else ""
-                    print(f"  [{ts}] You: {item.get('user', '')}{suffix}{meta_str}")
-                    print(f"           {settings.assistant_name}: {item.get('assistant', '')}")
-            continue
-        if lowered == "/reset":
-            engine.reset()
-            print("  [info] Conversation memory cleared.")
-            continue
+                    print(f"{settings.assistant_name} > {reply}")
 
-        header_printed = False
-
-        def _on_text_delta(chunk: str) -> None:
-            nonlocal header_printed
-            if not header_printed:
-                print(f"{settings.assistant_name} > ", end="", flush=True)
-                header_printed = True
-            print(chunk, end="", flush=True)
-
-        try:
-            reply = engine.handle_turn(
-                user_text,
-                confirm_fn=_confirm_prompt,
-                on_tool_event=_print_tool_event,
-                on_text_delta=_on_text_delta if settings.stream_enabled else None,
-            )
-            if header_printed:
-                print()
-            else:
-                print(f"{settings.assistant_name} > {reply}")
-
-            meta = engine.last_turn_meta
-            if meta is not None:
-                parts = [meta.route]
-                if meta.route == "local_llm":
-                    parts.append(meta.model)
-                elif meta.route != "local":
-                    think = meta.thinking_level or "default"
-                    parts.append(f"{meta.model}/{think}")
-                if meta.streamed and meta.ttft_ms is not None:
-                    parts.append(f"ttft {meta.ttft_ms}ms")
-                parts.append(f"total {meta.duration_ms}ms")
-                note = f" ({meta.fallback_note})" if meta.fallback_note else ""
-                print(f"  [{' | '.join(parts)}]{note}")
-        except Exception as exc:
-            if header_printed:
-                print()
-            print(f"  [error] Request failed: {exc}", file=sys.stderr)
-    # Clean up Ollama if we launched it.
-    if ollama_manager is not None:
-        ollama_manager.stop()
+                meta = engine.last_turn_meta
+                if meta is not None:
+                    parts = [meta.route]
+                    if meta.route == "local_llm":
+                        parts.append(meta.model)
+                    elif meta.route != "local":
+                        think = meta.thinking_level or "default"
+                        parts.append(f"{meta.model}/{think}")
+                    if meta.streamed and meta.ttft_ms is not None:
+                        parts.append(f"ttft {meta.ttft_ms}ms")
+                    parts.append(f"total {meta.duration_ms}ms")
+                    note = f" ({meta.fallback_note})" if meta.fallback_note else ""
+                    print(f"  [{' | '.join(parts)}]{note}")
+            except Exception as exc:
+                if header_printed:
+                    print()
+                print(f"  [error] Request failed: {exc}", file=sys.stderr)
+    finally:
+        if mcp_manager is not None:
+            mcp_manager.close()
+        if ollama_manager is not None:
+            ollama_manager.stop()
 
 
 if __name__ == "__main__":

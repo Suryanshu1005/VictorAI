@@ -287,3 +287,42 @@ def test_anti_stall_guard_nudges_model_to_call_tool() -> None:
     assert reply == "All good — pong!"
     assert len(local.calls) == 3
     assert "actually call the right tool" in local.calls[1]["text"]
+
+
+def test_handle_audio_turn_calls_tool_and_skips_no_speech_log(tmp_path: Path) -> None:
+    from assistant.logger import ConversationLogger
+
+    class AudioFakeProvider(FakeProvider):
+        def __init__(self, responses: list[LLMResponse]) -> None:
+            super().__init__(responses)
+            self.audio_calls: list[dict] = []
+
+        def send_audio(self, audio_bytes: bytes, *, mime_type: str = "audio/mp3", prompt: str = "", **kwargs) -> LLMResponse:
+            self.audio_calls.append({"bytes": audio_bytes, "mime": mime_type, "prompt": prompt})
+            return self._responses.pop(0)
+
+    logger = ConversationLogger(log_file=tmp_path / "conv.jsonl", model="test-model")
+    cloud = AudioFakeProvider(
+        [
+            LLMResponse(tool_calls=[ToolCall(id="ac_1", name="add", arguments={"a": 2, "b": 3})]),
+            LLMResponse(text="It's 5."),
+            LLMResponse(text="[NO_SPEECH]"),
+        ]
+    )
+    engine = AssistantEngine(
+        registry=_registry(),
+        cloud_provider=cloud,
+        provider_mode="hybrid",
+        logger=logger,
+    )
+    assert engine.supports_direct_audio() is True
+
+    reply = engine.handle_audio_turn(b"fake-mp3", mime_type="audio/mp3")
+    assert reply == "It's 5."
+    assert engine.last_turn_meta is not None and engine.last_turn_meta.route == "direct_audio"
+    assert len(cloud.audio_calls) == 1
+    assert len(logger.recent()) == 1
+
+    # Pure noise should NOT be logged as a turn.
+    assert engine.handle_audio_turn(b"noise", mime_type="audio/mp3") == "[NO_SPEECH]"
+    assert len(logger.recent()) == 1

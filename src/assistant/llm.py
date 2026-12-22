@@ -191,6 +191,42 @@ class GeminiProvider:
             on_text_delta=on_text_delta,
         )
 
+    def send_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/mp3",
+        prompt: str = (
+            "Listen to the user's spoken command. If it is empty or pure background noise, "
+            "reply with exactly [NO_SPEECH]. Otherwise act on it now—call the matching tool "
+            "if needed—and give your short spoken reply."
+        ),
+        tools: list[dict[str, Any]],
+        system_instruction: str,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> LLMResponse:
+        """Send an inline audio command straight to Gemini with tool declarations."""
+        types = self._types
+        self._contents.append(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(text=prompt),
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                ],
+            )
+        )
+        self._trim_history()
+        return self._invoke(
+            tools=tools,
+            system_instruction=system_instruction,
+            model=model,
+            thinking_level=thinking_level,
+            on_text_delta=on_text_delta,
+        )
+
     def send_tool_results(
         self,
         results: list[ToolResult],
@@ -214,6 +250,35 @@ class GeminiProvider:
             thinking_level=thinking_level,
             on_text_delta=on_text_delta,
         )
+
+    def describe_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        prompt: str,
+        *,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> str:
+        """Stateless single-shot Gemini Vision call (keeps screenshots out of chat history)."""
+        types = self._types
+        chosen_model = model or self._default_model
+        chosen_thinking = (
+            self._default_thinking_level if thinking_level is None else thinking_level
+        )
+        cfg_kwargs: dict[str, Any] = {"max_output_tokens": 250}
+        if chosen_thinking:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=chosen_thinking)
+        config = types.GenerateContentConfig(**cfg_kwargs)
+        raw = self._client.models.generate_content(
+            model=chosen_model,
+            contents=[
+                types.Part.from_text(text=prompt),
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            ],
+            config=config,
+        )
+        return (getattr(raw, "text", None) or "").strip()
 
     def _invoke(
         self,

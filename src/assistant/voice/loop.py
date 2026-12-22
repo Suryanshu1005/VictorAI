@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import sys
 import threading
 import time
+
+# Prevent Intel Fortran runtime (pulled in by numpy/onnxruntime) from aborting loudly on Ctrl+C.
+os.environ.setdefault("FOR_DISABLE_CONSOLE_CTRL_HANDLER", "1")
 from collections.abc import Callable
 from typing import Any
 
@@ -16,6 +21,7 @@ from assistant.ollama_manager import OllamaServerManager
 from assistant.tools import build_default_registry
 from assistant.voice.audio_io import (
     ContinuousMicStream,
+    encode_audio_for_gemini,
     list_input_devices,
     play_chime,
     record_until_silence,
@@ -54,11 +60,13 @@ class VoiceLoop:
         quiet_record_fn: RecordFn | None = None,
         chime_fn: ChimeFn | None = None,
         on_mic_pause: Callable[[], None] | None = None,
+        on_state_change: Callable[[str, str], None] | None = None,
         assistant_name: str = "Victor",
         max_record_seconds: int = 12,
         wake_phrases: tuple[str, ...] = ("hey victor", "ok victor", "hi victor"),
         followup_seconds: int = 8,
         cooldown_ms: int = 400,
+        direct_audio: bool = False,
     ) -> None:
         self._engine = engine
         self._stt = stt
@@ -67,11 +75,13 @@ class VoiceLoop:
         self._quiet_record_fn = quiet_record_fn or record_fn
         self._chime = chime_fn or (lambda _kind: None)
         self._on_mic_pause = on_mic_pause or (lambda: None)
+        self._on_state_change = on_state_change or (lambda _s, _c: None)
         self._assistant_name = assistant_name
         self._max_record_seconds = max_record_seconds
         self._wake_phrases = wake_phrases
         self._followup_seconds = max(0, followup_seconds)
         self._cooldown_s = max(0.0, cooldown_ms / 1000.0)
+        self._direct_audio = direct_audio
         self._stop_speech = threading.Event()
         self._cancel_listen = threading.Event()
         self._busy_lock = threading.Lock()
@@ -82,6 +92,13 @@ class VoiceLoop:
     @property
     def state(self) -> str:
         return self._state
+
+    def _set_state(self, state: str, caption: str = "") -> None:
+        self._state = state
+        try:
+            self._on_state_change(state, caption)
+        except Exception:
+            pass
 
     @property
     def in_followup(self) -> bool:
@@ -129,7 +146,7 @@ class VoiceLoop:
         spoken = prepare_for_speech(reply)
         if not spoken:
             return
-        self._state = "SPEAKING"
+        self._set_state("SPEAKING", spoken)
         self._on_mic_pause()
         t_tts = time.monotonic()
         self._tts.speak(spoken, stop_event=self._stop_speech)
@@ -149,7 +166,7 @@ class VoiceLoop:
         listen_ms: int = 0,
         stt_ms: int = 0,
     ) -> str:
-        self._state = "THINKING"
+        self._set_state("THINKING", transcript)
         print(f"You > {transcript}")
 
         t_llm = time.monotonic()
@@ -184,6 +201,63 @@ class VoiceLoop:
             self._followup_until = 0.0
         return reply
 
+    def _can_direct_audio(self) -> bool:
+        return self._direct_audio and bool(
+            getattr(self._engine, "supports_direct_audio", lambda: False)()
+        )
+
+    def _execute_audio(self, audio: object, *, listen_ms: int = 0) -> str | None:
+        """Send captured command audio straight to Gemini (skipping local STT), with fallback."""
+        self._set_state("THINKING", "Processing voice command...")
+        t_enc = time.monotonic()
+        audio_bytes, mime_type = encode_audio_for_gemini(audio)
+        enc_ms = round((time.monotonic() - t_enc) * 1000)
+        if not audio_bytes:
+            return None
+
+        size_kb = len(audio_bytes) / 1024.0
+        print(f"You > [voice audio, {size_kb:.1f} KB]")
+        t_llm = time.monotonic()
+        try:
+            reply = self._engine.handle_audio_turn(
+                audio_bytes,
+                mime_type=mime_type,
+                confirm_fn=self._voice_confirm,
+                on_tool_event=self._on_tool_event,
+            )
+        except Exception as exc:
+            print(f"  [voice] Direct audio failed ({type(exc).__name__}: {exc}); falling back to local STT.")
+            t_stt = time.monotonic()
+            transcript = self._stt.transcribe(audio).strip()
+            stt_ms = round((time.monotonic() - t_stt) * 1000)
+            if not transcript:
+                return None
+            return self._execute_transcript(transcript, listen_ms=listen_ms, stt_ms=stt_ms)
+
+        llm_ms = round((time.monotonic() - t_llm) * 1000)
+        if reply.strip() == "[NO_SPEECH]":
+            print(f"  [voice] Ignored background noise. (listen {listen_ms}ms | llm {llm_ms}ms)")
+            return None
+
+        print(f"{self._assistant_name} > {reply}")
+        meta = self._engine.last_turn_meta
+        if meta is not None:
+            print(
+                f"  [direct_audio | {meta.model}/{meta.thinking_level or 'default'} | "
+                f"listen {listen_ms}ms | enc {enc_ms}ms | llm {llm_ms}ms]"
+            )
+
+        self._speak_reply(reply)
+        if self._stop_speech.is_set():
+            self._followup_until = time.monotonic() + max(self._followup_seconds, 6)
+            print("  [interrupted — listening for next command]")
+        elif self._followup_seconds > 0:
+            self._followup_until = time.monotonic() + self._followup_seconds
+            print(f"  [follow-up open for {self._followup_seconds}s]")
+        else:
+            self._followup_until = 0.0
+        return reply
+
     def run_once(self) -> str | None:
         """Run one push-to-talk listen -> transcribe -> engine -> speak cycle."""
         if not self._busy_lock.acquire(blocking=False):
@@ -195,7 +269,7 @@ class VoiceLoop:
         try:
             self._stop_speech.clear()
             self._cancel_listen.clear()
-            self._state = "LISTENING"
+            self._set_state("LISTENING", "Speak now...")
             print("\n  [listening... speak now]")
             self._chime("listen")
             t_listen = time.monotonic()
@@ -206,6 +280,9 @@ class VoiceLoop:
                 return None
 
             self._chime("done")
+            if self._can_direct_audio():
+                return self._execute_audio(audio, listen_ms=listen_ms)
+
             t_stt = time.monotonic()
             transcript = self._stt.transcribe(audio).strip()
             stt_ms = round((time.monotonic() - t_stt) * 1000)
@@ -215,7 +292,7 @@ class VoiceLoop:
 
             return self._execute_transcript(transcript, listen_ms=listen_ms, stt_ms=stt_ms)
         finally:
-            self._state = "IDLE"
+            self._set_state("IDLE")
             self._busy_lock.release()
 
     def process_wake_utterance(
@@ -248,7 +325,7 @@ class VoiceLoop:
                 return True, reply
 
             # Wake-only utterance: "Hey Victor" -> chime and record command
-            self._state = "LISTENING"
+            self._set_state("LISTENING", f"Heard '{match.phrase}' — speak now...")
             print(f"\n  [wake: '{match.phrase}' — listening...]")
             self._chime("listen")
             t_cmd = time.monotonic()
@@ -259,6 +336,10 @@ class VoiceLoop:
                 return True, None
 
             self._chime("done")
+            if self._can_direct_audio():
+                reply = self._execute_audio(cmd_audio, listen_ms=cmd_listen_ms)
+                return True, reply
+
             t_cmd_stt = time.monotonic()
             command = self._stt.transcribe(cmd_audio).strip()
             cmd_stt_ms = round((time.monotonic() - t_cmd_stt) * 1000)
@@ -269,7 +350,7 @@ class VoiceLoop:
             reply = self._execute_transcript(command, listen_ms=cmd_listen_ms, stt_ms=cmd_stt_ms)
             return True, reply
         finally:
-            self._state = "IDLE"
+            self._set_state("IDLE")
             self._busy_lock.release()
 
     def process_followup_utterance(
@@ -284,6 +365,10 @@ class VoiceLoop:
 
         try:
             self._stop_speech.clear()
+            if self._can_direct_audio():
+                self._chime("done")
+                return self._execute_audio(audio, listen_ms=listen_ms)
+
             t_stt = time.monotonic()
             transcript = self._stt.transcribe(audio).strip()
             stt_ms = round((time.monotonic() - t_stt) * 1000)
@@ -298,7 +383,7 @@ class VoiceLoop:
             self._chime("done")
             return self._execute_transcript(transcript, listen_ms=listen_ms, stt_ms=stt_ms)
         finally:
-            self._state = "IDLE"
+            self._set_state("IDLE")
             self._busy_lock.release()
 
     def trigger_manual(self) -> None:
@@ -394,6 +479,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override WAKE_BACKEND from .env.",
     )
     parser.add_argument("--no-download-vad", action="store_true", help="Skip downloading Silero VAD ONNX.")
+    parser.add_argument("--no-hud", action="store_true", help="Disable the floating status pill HUD.")
     return parser.parse_args(argv)
 
 
@@ -424,7 +510,6 @@ def main(argv: list[str] | None = None) -> int:
         print("Missing GEMINI_API_KEY in .env (or set LLM_PROVIDER=ollama).", file=sys.stderr)
         return 1
 
-    registry = build_default_registry(settings)
     logger = ConversationLogger(log_file=settings.log_file, model=settings.gemini_model)
 
     cloud_provider = (
@@ -437,6 +522,16 @@ def main(argv: list[str] | None = None) -> int:
         if has_gemini_key and settings.llm_provider in {"hybrid", "gemini"}
         else None
     )
+    registry = build_default_registry(
+        settings,
+        vision_fn=(cloud_provider.describe_image if cloud_provider is not None else None),
+    )
+    mcp_manager = None
+    if settings.mcp_enabled:
+        from assistant.mcp_client import MCPManager
+
+        mcp_manager = MCPManager(settings.mcp_config_path)
+        mcp_manager.connect_all(registry)
     ollama_manager: OllamaServerManager | None = None
     if settings.llm_provider in {"hybrid", "ollama"}:
         ollama_manager = OllamaServerManager(
@@ -532,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     def _quiet_record_fn(max_seconds: int) -> object | None:
         detector = EndOfSpeechDetector(
             scorer,
-            min_speech_ms=256,  # Ignore brief clicks/coughs that cause Whisper hallucinations.
+            min_speech_ms=400,  # Ignore brief clicks/coughs that cause Whisper hallucinations.
             silence_ms=wake_silence_ms,
             initial_timeout_ms=max_seconds * 1000,
             # Allow a full command even if speech begins near the end of the idle window.
@@ -552,6 +647,17 @@ def main(argv: list[str] | None = None) -> int:
             quiet=True,
         )
 
+    from assistant.voice.hud import StatusHUD
+
+    hud: StatusHUD | None = None
+    hud_callback: Callable[[str, str], None] | None = None
+    if not args.no_hud and not args.once:
+        hud = StatusHUD(assistant_name=settings.assistant_name)
+        if hud.start():
+            hud_callback = hud.update
+        else:
+            hud = None
+
     loop = VoiceLoop(
         engine=engine,
         stt=stt,
@@ -560,12 +666,16 @@ def main(argv: list[str] | None = None) -> int:
         quiet_record_fn=_quiet_record_fn,
         chime_fn=play_chime,
         on_mic_pause=(mic_stream.pause if mic_stream is not None else None),
+        on_state_change=hud_callback,
         assistant_name=settings.assistant_name,
         max_record_seconds=settings.voice_max_record_seconds,
         wake_phrases=settings.wake_phrases,
         followup_seconds=settings.wake_followup_seconds,
         cooldown_ms=settings.wake_cooldown_ms,
+        direct_audio=settings.voice_direct_audio and engine.supports_direct_audio(),
     )
+    if hud is not None:
+        hud._on_click = loop.trigger_manual
 
     # Wire quiet-listener cancellation so Ctrl+Space interrupts wake waiting cleanly.
     loop._cancel_listen = cancel_quiet  # type: ignore[assignment]
@@ -575,13 +685,18 @@ def main(argv: list[str] | None = None) -> int:
         if settings.tts_provider == "kokoro"
         else f"{settings.tts_provider} ({settings.tts_voice})"
     )
+    direct_label = (
+        f"on ({settings.fast_model})"
+        if settings.voice_direct_audio and engine.supports_direct_audio()
+        else "off"
+    )
     print(
         f"{settings.assistant_name} Voice Mode ready!\n"
         f"  activation: {activation_mode}"
         + (f" ({wake_backend})" if activation_mode == "wake" else "")
         + f" | hotkey override: {settings.voice_hotkey}\n"
         f"  mic: {mic_label}\n"
-        f"  STT: faster-whisper {settings.stt_model} ({settings.stt_device}/{settings.stt_compute_type})\n"
+        f"  STT: faster-whisper {settings.stt_model} ({settings.stt_device}/{settings.stt_compute_type}) | direct audio: {direct_label}\n"
         f"  VAD: {vad_backend} (silence: {settings.vad_silence_ms}ms) | TTS: {tts_label}\n"
         f"  mode: {settings.llm_provider} | follow-up: {settings.wake_followup_seconds}s | log: {settings.log_file}\n"
         "Press Ctrl+C to quit."
@@ -650,11 +765,20 @@ def main(argv: list[str] | None = None) -> int:
         print("\nGoodbye!")
         return 0
     finally:
+        # Suppress duplicate Ctrl+C while background threads/Ollama finish shutting down.
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except Exception:
+            pass
         stop_event.set()
         cancel_quiet.set()
+        if hud is not None:
+            hud.stop()
         if mic_stream is not None:
             mic_stream.stop()
         hotkey.stop()
+        if mcp_manager is not None:
+            mcp_manager.close()
         if ollama_manager is not None:
             ollama_manager.stop()
 

@@ -119,7 +119,7 @@ class EndOfSpeechDetector:
         scorer: SpeechScorer,
         *,
         chunk_ms: int = 32,
-        threshold: float = 0.5,
+        threshold: float = 0.75,
         min_speech_ms: int = 160,
         silence_ms: int = 900,
         initial_timeout_ms: int = 5000,
