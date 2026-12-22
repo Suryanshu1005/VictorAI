@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import queue
 import threading
+import wave
 from collections.abc import Callable
 from typing import Literal
 
@@ -306,3 +308,48 @@ def play_audio_interruptible(
         return False
     sd.wait()
     return True
+
+
+def encode_audio_for_gemini(
+    audio: object,
+    sample_rate: int = 16000,
+    bitrate: int = 32000,
+) -> tuple[bytes, str]:
+    """Encode 16 kHz mono float32 PCM to compact MP3 (via PyAV), falling back to WAV."""
+    import numpy as np
+
+    pcm = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if pcm.size == 0:
+        return b"", "audio/mp3"
+
+    pcm = np.clip(pcm, -1.0, 1.0)
+    try:
+        import av
+
+        buf = io.BytesIO()
+        container = av.open(buf, mode="w", format="mp3")
+        stream = container.add_stream("mp3", rate=sample_rate)
+        stream.codec_context.layout = "mono"
+        stream.codec_context.bit_rate = bitrate
+        frame = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="fltp", layout="mono")
+        frame.sample_rate = sample_rate
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+        container.close()
+        mp3_bytes = buf.getvalue()
+        if mp3_bytes:
+            return mp3_bytes, "audio/mp3"
+    except Exception:
+        pass
+
+    # Stdlib fallback: 16-bit mono PCM WAV.
+    pcm_i16 = (pcm * 32767.0).astype(np.int16)
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_i16.tobytes())
+    return wav_buf.getvalue(), "audio/wav"

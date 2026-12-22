@@ -305,6 +305,7 @@ class AssistantEngine:
         on_tool_event: ToolEventFn | None,
         on_text_delta: TextDeltaFn | None,
         tool_trace: list[dict[str, Any]],
+        initial_response: LLMResponse | None = None,
     ) -> tuple[str, str | None, int | None, bool]:
         streamed_any = False
         first_ttft_ms: int | None = None
@@ -320,13 +321,17 @@ class AssistantEngine:
 
         delta_cb = _delta_wrapper if on_text_delta is not None else None
 
-        response: LLMResponse = provider.send_user(
-            user_text,
-            tools=tools,
-            system_instruction=system_instruction,
-            model=model,
-            thinking_level=thinking_level,
-            on_text_delta=delta_cb,
+        response: LLMResponse = (
+            initial_response
+            if initial_response is not None
+            else provider.send_user(
+                user_text,
+                tools=tools,
+                system_instruction=system_instruction,
+                model=model,
+                thinking_level=thinking_level,
+                on_text_delta=delta_cb,
+            )
         )
         if first_ttft_ms is None:
             first_ttft_ms = response.ttft_ms
@@ -519,6 +524,112 @@ class AssistantEngine:
                 duration_ms=duration_ms,
                 ttft_ms=ttft_ms,
                 route=route,
+                model=model,
+                thinking_level=thinking_level,
+            )
+        return reply
+
+    def supports_direct_audio(self) -> bool:
+        """Return True when the configured cloud provider can handle inline audio directly."""
+        return self._cloud_provider is not None and callable(
+            getattr(self._cloud_provider, "send_audio", None)
+        )
+
+    def handle_audio_turn(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/mp3",
+        confirm_fn: ConfirmFn | None = None,
+        on_tool_event: ToolEventFn | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+    ) -> str:
+        """Send spoken audio directly to Gemini with tool declarations (skips separate STT)."""
+        if not self.supports_direct_audio():
+            raise RuntimeError("Direct audio requires a Gemini cloud provider.")
+
+        provider = self._cloud_provider
+        assert provider is not None
+        started = time.monotonic()
+        tools = self._registry.declarations()
+        model = self._fast_model
+        thinking_level = self._fast_thinking
+        tool_trace: list[dict[str, Any]] = []
+
+        context_note = ""
+        if self._recent_turns and self._last_provider is not provider:
+            context_note = (
+                self._build_handoff_prompt(
+                    "Now listen to the attached audio command and act on it.", provider
+                )
+                + "\n"
+            )
+        prompt = (
+            f"{context_note}"
+            "Listen to the user's spoken command. If it is empty or pure background noise, "
+            "reply with exactly [NO_SPEECH]. Otherwise act on it right now—call the matching tool "
+            "if needed—and give your short spoken reply."
+        )
+
+        try:
+            initial = provider.send_audio(  # type: ignore[attr-defined]
+                audio_bytes,
+                mime_type=mime_type,
+                prompt=prompt,
+                tools=tools,
+                system_instruction=self._cloud_instruction,
+                model=model,
+                thinking_level=thinking_level,
+                on_text_delta=on_text_delta,
+            )
+            reply, interaction_id, ttft_ms, streamed_any = self._run_provider_loop(
+                provider=provider,
+                user_text="[voice audio]",
+                tools=tools,
+                system_instruction=self._cloud_instruction,
+                model=model,
+                thinking_level=thinking_level,
+                started=started,
+                confirm_fn=confirm_fn,
+                on_tool_event=on_tool_event,
+                on_text_delta=on_text_delta,
+                tool_trace=tool_trace,
+                initial_response=initial,
+            )
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.log_error(
+                    user_text="[voice audio]",
+                    error=str(exc),
+                    tool_calls=tool_trace,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                    route="direct_audio",
+                    model=model,
+                    thinking_level=thinking_level,
+                )
+            raise
+
+        duration_ms = round((time.monotonic() - started) * 1000)
+        self._last_provider = provider
+        if reply.strip() != "[NO_SPEECH]":
+            self._record_turn_summary("direct_audio", "[voice audio]", reply, tool_trace)
+        self.last_turn_meta = TurnMeta(
+            route="direct_audio",
+            model=model,
+            thinking_level=thinking_level,
+            duration_ms=duration_ms,
+            ttft_ms=ttft_ms,
+            streamed=streamed_any,
+        )
+        if self._logger is not None and reply.strip() != "[NO_SPEECH]":
+            self._logger.log_turn(
+                user_text="[voice audio]",
+                assistant_reply=reply,
+                tool_calls=tool_trace,
+                interaction_id=interaction_id,
+                duration_ms=duration_ms,
+                ttft_ms=ttft_ms,
+                route="direct_audio",
                 model=model,
                 thinking_level=thinking_level,
             )

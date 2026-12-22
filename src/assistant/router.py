@@ -40,6 +40,18 @@ _DEEP_KEYWORDS = (
     "kill",
     "task manager",
     "running",
+    "my screen",
+    "on screen",
+    "look at this",
+    "this error",
+    "screenshot",
+    "webpage",
+    "web page",
+    "read the page",
+    "summarize the page",
+    "click on",
+    "fill the form",
+    "browser tab",
 )
 
 _GREETING_RE = re.compile(

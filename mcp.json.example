@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--browser", "chrome"],
+      "enabled": true,
+      "allow_tools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_fill_form",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_navigate_back",
+        "browser_tabs",
+        "browser_wait_for",
+        "browser_close"
+      ],
+      "confirm_tools": [
+        "browser_evaluate",
+        "browser_run_code",
+        "browser_file_upload"
+      ],
+      "max_output_chars": 10000
+    }
+  }
+}

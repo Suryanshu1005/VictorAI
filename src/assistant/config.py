@@ -101,6 +101,7 @@ class Settings:
     voice_max_record_seconds: int = 12
     voice_mic_index: int | None = None
     voice_mic_name: str = ""
+    voice_direct_audio: bool = False
     # Phase 3A hands-free wake activation settings
     voice_activation_mode: str = "wake"  # "wake" | "ptt"
     wake_backend: str = "wake_phrase"  # "wake_phrase" | "openwakeword"
@@ -109,6 +110,9 @@ class Settings:
     wake_model_path: str = ""
     wake_followup_seconds: int = 8
     wake_cooldown_ms: int = 400
+    # MCP tool servers (configured via mcp.json)
+    mcp_enabled: bool = False
+    mcp_config_path: Path = Path("mcp.json")
 
 
 def load_settings(env_path: Path | None = None) -> Settings:
@@ -163,6 +167,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
     except ValueError:
         voice_mic_index = None
     voice_mic_name = os.getenv("VOICE_MIC_NAME", "").strip()
+    voice_direct_audio = _parse_bool(os.getenv("VOICE_DIRECT_AUDIO", "false"), False)
 
     voice_activation_mode = _clean_choice(
         os.getenv("VOICE_ACTIVATION_MODE", "wake"), VALID_ACTIVATION_MODES, "wake"
@@ -183,6 +188,8 @@ def load_settings(env_path: Path | None = None) -> Settings:
     wake_model_path = os.getenv("WAKE_MODEL_PATH", "").strip()
     wake_followup_seconds = _parse_int(os.getenv("WAKE_FOLLOWUP_SECONDS", "8"), 8, minimum=0)
     wake_cooldown_ms = _parse_int(os.getenv("WAKE_COOLDOWN_MS", "400"), 400, minimum=0)
+    mcp_enabled = _parse_bool(os.getenv("MCP_ENABLED", "false"), False)
+    mcp_config_path = Path(os.getenv("MCP_CONFIG_PATH", "mcp.json").strip() or "mcp.json")
 
     return Settings(
         gemini_api_key=api_key,
@@ -216,6 +223,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
         voice_max_record_seconds=voice_max_record_seconds,
         voice_mic_index=voice_mic_index,
         voice_mic_name=voice_mic_name,
+        voice_direct_audio=voice_direct_audio,
         voice_activation_mode=voice_activation_mode,
         wake_backend=wake_backend,
         wake_phrases=wake_phrases,
@@ -223,4 +231,6 @@ def load_settings(env_path: Path | None = None) -> Settings:
         wake_model_path=wake_model_path,
         wake_followup_seconds=wake_followup_seconds,
         wake_cooldown_ms=wake_cooldown_ms,
+        mcp_enabled=mcp_enabled,
+        mcp_config_path=mcp_config_path,
     )

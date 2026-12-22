@@ -29,6 +29,17 @@ def test_prepare_for_speech_strips_emojis() -> None:
     assert "All done" in spoken
 
 
+def test_prepare_for_speech_converts_roman_numerals() -> None:
+    spoken = prepare_for_speech(
+        "Grand Theft Auto VI, Elder Scrolls VI, Final Fantasy VII, and GTA IV. I like Windows 11."
+    )
+    assert "Grand Theft Auto 6" in spoken
+    assert "Elder Scrolls 6" in spoken
+    assert "Final Fantasy 7" in spoken
+    assert "GTA 4" in spoken
+    assert "I like" in spoken  # pronoun untouched
+
+
 def test_prepare_for_speech_truncates_long_text() -> None:
     text = "Sentence one is short. " * 60
     spoken = prepare_for_speech(text, max_chars=200)
@@ -101,3 +112,19 @@ def test_parse_voice_spec_single_and_blend() -> None:
     assert abs(blend[0][1] - 0.7) < 1e-6
     assert blend[1][0] == "bm_george"
     assert abs(blend[1][1] - 0.3) < 1e-6
+
+
+def test_encode_audio_for_gemini_mp3_and_empty() -> None:
+    import numpy as np
+
+    from assistant.voice.audio_io import encode_audio_for_gemini
+
+    empty_bytes, _ = encode_audio_for_gemini([])
+    assert empty_bytes == b""
+
+    pcm = (np.sin(2 * np.pi * 440 * np.arange(16000) / 16000) * 0.2).astype(np.float32)
+    encoded, mime = encode_audio_for_gemini(pcm, sample_rate=16000)
+    assert mime in {"audio/mp3", "audio/wav"}
+    assert len(encoded) > 500
+    if mime == "audio/mp3":
+        assert len(encoded) < 12000  # compact ~4-5 KB/s MP3

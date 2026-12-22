@@ -29,6 +29,25 @@ _EMOJI_RE = re.compile(
     "]+",
     flags=re.UNICODE,
 )
+# Skip ambiguous single-letter numerals ("I", "V", "X") so pronouns/letters stay untouched.
+_ROMAN_NUMERAL_MAP: dict[str, str] = {
+    "II": "2",
+    "III": "3",
+    "IV": "4",
+    "VI": "6",
+    "VII": "7",
+    "VIII": "8",
+    "IX": "9",
+    "XI": "11",
+    "XII": "12",
+    "XIII": "13",
+    "XIV": "14",
+    "XV": "15",
+    "XVI": "16",
+}
+_ROMAN_NUMERAL_RE = re.compile(
+    r"(\b[A-Za-z]{2,}\s)(XVI|XV|XIV|XIII|XII|VIII|VII|III|XI|IX|VI|IV|II)\b"
+)
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
 _YES_PHRASES = (
@@ -73,6 +92,7 @@ def prepare_for_speech(text: str, *, max_chars: int = 700) -> str:
     cleaned = _EMPHASIS_RE.sub("", cleaned)
     cleaned = _UNDERLINE_EMPH_RE.sub("", cleaned)
     cleaned = _EMOJI_RE.sub("", cleaned)
+    cleaned = _ROMAN_NUMERAL_RE.sub(lambda m: f"{m.group(1)}{_ROMAN_NUMERAL_MAP[m.group(2)]}", cleaned)
     cleaned = cleaned.replace("|", ", ")
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
 

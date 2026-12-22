@@ -14,6 +14,9 @@ from urllib.parse import quote_plus, urlparse
 import psutil
 
 from assistant.registry import ToolSpec
+from assistant.tools.app_index import AppIndex, is_blocked_app, launch_installed_app
+
+_APP_INDEX = AppIndex()
 
 # Explicitly allowlisted apps mapped to safe launch specs (no shell=True).
 APP_ALLOWLIST: dict[str, tuple[str, ...]] = {
@@ -25,6 +28,7 @@ APP_ALLOWLIST: dict[str, tuple[str, ...]] = {
     "vscode": ("code",),
     "chrome": ("chrome",),
     "edge": ("msedge",),
+    "paint": ("mspaint.exe",),
 }
 
 # URI-based Windows shortcuts opened via os.startfile.
@@ -100,8 +104,17 @@ def _find_browser_fallback(app_key: str) -> str | None:
 
 
 def open_app(app_name: str) -> dict[str, Any]:
-    """Launch an allowlisted Windows application."""
-    key = app_name.strip().lower().replace(" ", "_")
+    """Launch a Windows application (priority aliases + auto-discovered Start Menu/Store apps)."""
+    raw = app_name.strip()
+    if not raw:
+        return {"ok": False, "error": "App name cannot be empty."}
+    if is_blocked_app(raw):
+        return {
+            "ok": False,
+            "error": f"App '{raw}' is blocked for safety (shells and admin tools cannot be launched automatically).",
+        }
+
+    key = raw.lower().replace(" ", "_")
     aliases = {
         "vs_code": "vscode",
         "visual_studio_code": "vscode",
@@ -117,8 +130,6 @@ def open_app(app_name: str) -> dict[str, Any]:
     }
     key = aliases.get(key, key)
 
-    allowed_names = sorted([*APP_ALLOWLIST.keys(), *URI_ALLOWLIST.keys()])
-
     if key in URI_ALLOWLIST:
         if sys.platform == "win32":
             os.startfile(URI_ALLOWLIST[key])  # type: ignore[attr-defined]
@@ -126,27 +137,86 @@ def open_app(app_name: str) -> dict[str, Any]:
         return {"ok": False, "error": f"'{key}' URI launch is only supported on Windows."}
 
     cmd = APP_ALLOWLIST.get(key)
-    if cmd is None:
-        return {
-            "ok": False,
-            "error": f"App '{app_name}' is not in the allowlist.",
-            "allowed_apps": allowed_names,
-        }
+    if cmd is not None:
+        executable = shutil.which(cmd[0]) or _find_browser_fallback(key)
+        if executable is not None:
+            subprocess.Popen(
+                [executable, *cmd[1:]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {"ok": True, "launched": key, "executable": executable}
 
-    executable = shutil.which(cmd[0]) or _find_browser_fallback(key)
-    if executable is None:
-        return {
-            "ok": False,
-            "error": f"Could not find executable for '{key}' ({cmd[0]}) on this PC.",
-        }
+    # Dynamic discovery across all installed Win32, Electron, Microsoft Store/UWP, and Steam apps.
+    match, candidates = _APP_INDEX.find(raw)
+    if match is None:
+        match, candidates = _APP_INDEX.find(raw, refresh=True)
+    if match is not None:
+        return launch_installed_app(match)
 
-    subprocess.Popen(
-        [executable, *cmd[1:]],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return {"ok": True, "launched": key, "executable": executable}
+    return {
+        "ok": False,
+        "error": f"Could not find an installed app matching '{raw}'.",
+        "suggestions": [c.name for c in candidates[:5]],
+    }
+
+
+def open_folder(path: str) -> dict[str, Any]:
+    """Open a local folder or drive (e.g. C:\\, D drive, Downloads) in Windows File Explorer."""
+    raw = path.strip()
+    if not raw:
+        return {"ok": False, "error": "Folder or drive path cannot be empty."}
+
+    lowered = raw.lower().rstrip(".!")
+    home = os.path.expanduser("~")
+    friendly_map: dict[str, str] = {
+        "home": home,
+        "user": home,
+        "downloads": os.path.join(home, "Downloads"),
+        "download": os.path.join(home, "Downloads"),
+        "desktop": os.path.join(home, "Desktop"),
+        "documents": os.path.join(home, "Documents"),
+        "docs": os.path.join(home, "Documents"),
+        "pictures": os.path.join(home, "Pictures"),
+        "photos": os.path.join(home, "Pictures"),
+        "music": os.path.join(home, "Music"),
+        "videos": os.path.join(home, "Videos"),
+    }
+    drive_match = re.fullmatch(r"([a-z])(?:\s*drive|:\s*\\?/?)?", lowered)
+    if drive_match:
+        target = f"{drive_match.group(1).upper()}:\\"
+    elif lowered in friendly_map:
+        target = friendly_map[lowered]
+    else:
+        target = os.path.expandvars(os.path.expanduser(raw))
+
+    if not os.path.isdir(target):
+        return {"ok": False, "error": f"Folder or drive not found: '{target}'."}
+
+    if sys.platform == "win32":
+        subprocess.Popen(
+            ["explorer.exe", os.path.normpath(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return {"ok": True, "opened": os.path.normpath(target)}
+    return {"ok": False, "error": "open_folder is only supported on Windows."}
+
+
+def list_installed_apps(query: str = "", limit: int = 500) -> dict[str, Any]:
+    """Search installed Windows apps (auto-discovered from Start Menu, Desktop & Microsoft Store)."""
+    all_apps = _APP_INDEX.load()
+    clamped = max(1, min(500, int(limit)))
+    matches = _APP_INDEX.search(query, limit=clamped)
+    return {
+        "ok": True,
+        "query": query.strip(),
+        "count": len(matches),
+        "total": len(all_apps),
+        "apps": [m.name for m in matches],
+    }
 
 
 _DOMAIN_RE = re.compile(
@@ -278,18 +348,67 @@ def get_system_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="open_app",
-            description=f"Open an allowlisted Windows application. Allowed apps: {', '.join(all_apps)}.",
+            description=(
+                "Open any installed Windows application by name (auto-discovers Win32, Electron, "
+                "Microsoft Store/UWP, and Steam apps with fuzzy matching—e.g. Discord, Telegram, "
+                "Spotify, Zoom, VLC, Word, Excel, Brave, VS Code, Chrome, Sticky Notes, Settings). "
+                "Shells and admin tools (PowerShell, CMD, regedit) are blocked for safety."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "app_name": {
                         "type": "string",
-                        "description": f"Name of the app to open ({', '.join(all_apps)}).",
+                        "description": "Name of the installed app to open.",
                     }
                 },
                 "required": ["app_name"],
             },
             handler=open_app,
+            risk_level="safe",
+        ),
+        ToolSpec(
+            name="open_folder",
+            description=(
+                "Open a local drive or folder directly in Windows File Explorer "
+                "(e.g. 'C:', 'D drive', 'Downloads', 'Desktop', 'Documents', or a full folder path). "
+                "Always use this instead of open_url or open_app for drives and folders."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Drive letter, friendly name (Downloads, Desktop, etc.), or folder path.",
+                    }
+                },
+                "required": ["path"],
+            },
+            handler=open_folder,
+            risk_level="safe",
+        ),
+        ToolSpec(
+            name="list_installed_apps",
+            description=(
+                "Search or list all installed Windows apps (Start Menu, Desktop shortcuts, and Microsoft Store). "
+                "When looking for a CATEGORY like 'games', 'browsers', 'code editors', or 'media players', "
+                "leave `query` EMPTY so you receive the full list and can pick out every matching app yourself—"
+                "do NOT pass query='game' because most games (e.g. Cyberpunk 2077, Counter-Strike 2) don't have 'game' in their name."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Specific app name substring only. Leave empty when categorizing (e.g. finding all games).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of app names to return (1-500, default 500).",
+                    },
+                },
+            },
+            handler=list_installed_apps,
             risk_level="safe",
         ),
         ToolSpec(
